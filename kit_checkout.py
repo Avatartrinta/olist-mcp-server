@@ -52,6 +52,13 @@ MODO_EXPEDICAO = os.environ.get("CHECKOUT_EXPEDICAO", "auto")
 # PrintNode: imprime a etiqueta na Zebra de cada embalador (cada PC escolhe a sua).
 PRINTNODE_API_KEY = os.environ.get("PRINTNODE_API_KEY", "")
 PRINTNODE_URL = "https://api.printnode.com"
+# Canais que o app não atende (usar o checkout normal do Olist). Padrão: FBA e TikTok.
+CANAIS_FORA = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_FORA", "FBA,TIKTOK").split(",") if x.strip()]
+
+
+def canal_fora(nome: str) -> bool:
+    n = (nome or "").upper().replace(" ", "")
+    return any(c.replace(" ", "") in n for c in CANAIS_FORA)
 # Quantos dias para trás o modo fila procura pedidos pendentes.
 FILA_DIAS = int(os.environ.get("CHECKOUT_FILA_DIAS", "3"))
 COOKIE = "kit_checkout"
@@ -370,7 +377,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 for sep in r.get("itens") or []:
                     canal = ((sep.get("ecommerce") or {}).get("nome") or "")
                     venda = sep.get("venda") or {}
-                    if not sep.get("formaEnvio") or "FBA" in canal.upper():
+                    if not sep.get("formaEnvio") or canal_fora(canal):
                         continue
                     if int(venda.get("situacao") or 0) in (2, 5, 6):  # cancelado, enviado, entregue
                         continue
@@ -470,6 +477,9 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             situacao = int(pedido.get("situacao", -1))
             if situacao == 2:
                 raise CheckoutErro(f"Pedido {pedido['numeroPedido']} está CANCELADO. Não embale.")
+            canal = (pedido.get("ecommerce") or {}).get("nome", "")
+            if canal_fora(canal):
+                raise CheckoutErro(f"Pedido {pedido['numeroPedido']} é do {canal}: use o checkout normal do Olist.")
             lista_kits = await kits()
             achados, sobras = montar_kits(pedido.get("itens") or [], lista_kits)
             base = {
@@ -514,6 +524,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             pedido = await tiny("GET", f"/pedidos/{int(corpo['idPedido'])}")
             if int(pedido.get("situacao", -1)) == 2:
                 raise CheckoutErro("Pedido cancelado. Não embale.")
+            if canal_fora((pedido.get("ecommerce") or {}).get("nome", "")):
+                raise CheckoutErro("Este canal não é atendido pelo app: use o checkout normal do Olist.")
             achados, sobras = montar_kits(pedido.get("itens") or [], await kits())
             if not achados:
                 raise CheckoutErro("Este pedido não tem kit cadastrado no app.")
