@@ -21,6 +21,7 @@ Rotas (todas sob /kit, protegidas por CHECKOUT_KEY):
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import os
@@ -199,9 +200,15 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
         agrupamentos.sort(key=lambda a: int(a["id"]), reverse=True)
 
+        id_venda = int(pedido.get("id") or 0)
+
         def exp_da_nf(det):
+            # Shopee/ML guardam a expedição pela VENDA (tipoObjeto "venda", notaFiscal null),
+            # mesmo quando a nota é adicionada; TikTok/Shein guardam pela nota.
             for e in det.get("expedicoes") or []:
-                if int(e.get("idObjeto") or 0) == id_nf or int((e.get("notaFiscal") or {}).get("id") or 0) == id_nf:
+                ids = {int(e.get("idObjeto") or 0), int((e.get("notaFiscal") or {}).get("id") or 0),
+                       int((e.get("venda") or {}).get("id") or 0)}
+                if id_nf in ids or (id_venda and id_venda in ids):
                     return e
             return None
 
@@ -224,7 +231,15 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             alvo["identificacao"] = det.get("identificacao", alvo.get("identificacao", ""))
             if not exp:
                 raise CheckoutErro("A nota entrou no agrupamento mas não achei a expedição dela.")
-        urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
+        urls = []
+        for tentativa in range(4):  # Shopee demora alguns segundos para gerar o rastreio
+            try:
+                urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
+                break
+            except CheckoutErro as e:
+                if tentativa == 3 or "instantes" not in str(e).lower():
+                    raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
+                await asyncio.sleep(5)
         return {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": urls}
 
 
@@ -297,7 +312,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                          "kit": kit["sku"], "idPedido": venda.get("id")}
             if MODO_EXPEDICAO == "auto":
                 try:
-                    resultado.update(await etiqueta({"transportador": {"formaEnvio": sep.get("formaEnvio")}},
+                    resultado.update(await etiqueta({"id": venda.get("id"), "transportador": {"formaEnvio": sep.get("formaEnvio")}},
                                                     int(sep["notaFiscal"]["id"])))
                 except CheckoutErro as e:
                     resultado["avisoEtiqueta"] = str(e)
@@ -550,7 +565,7 @@ async function bipar(cod){
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
   try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value});
-   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(p.urls&&p.urls.length){t+=' Etiqueta aberta: cole no kit que você bipou.';p.urls.forEach(u=>window.open(u,'_blank'));}else if(p.avisoEtiqueta)t+=' Etiqueta: '+p.avisoEtiqueta;aviso(t,p.urls&&p.urls.length?'ok':'warn');som(true);carregarResumo();return;}
+   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(p.urls&&p.urls.length){t+=' Etiqueta aberta: cole no kit que você bipou.';p.urls.forEach(u=>window.open(u,'_blank'));}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,p.urls&&p.urls.length?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
    $('#passo').textContent='Passo 2 · bipe o EAN do kit';$('#scan').placeholder='Bipe o código de barras do kit';desenhar();
@@ -572,9 +587,9 @@ async function concluir(){
   let t=`✔ Pedido ${r.numero} EMBALADO.`;
   if(r.urls&&r.urls.length){t+=` Etiqueta aberta (agrupamento ${r.agrupamento}).`;r.urls.forEach(u=>window.open(u,'_blank'));}
   else if(r.avisoEtiqueta)t+=` Etiqueta: ${r.avisoEtiqueta}`;
-  aviso(t,r.urls&&r.urls.length?'ok':'warn');carregarResumo();setTimeout(reiniciar,1500);
+  aviso(t,r.urls&&r.urls.length?'ok':'warn');carregarResumo();if(r.urls&&r.urls.length)setTimeout(reiniciar,1500);else{estado.jaEmbalado=true;$('#btnEtq').classList.remove('hide');}
  }catch(e){aviso(e.message,'err');som(false);}}
-async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});(r.urls||[]).forEach(u=>window.open(u,'_blank'));aviso('Etiqueta reaberta.','ok');}catch(e){aviso(e.message,'err');}}
+async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});(r.urls||[]).forEach(u=>window.open(u,'_blank'));aviso('Etiqueta aberta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
 async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
  $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
