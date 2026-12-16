@@ -679,6 +679,7 @@ document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(
 (async()=>{const sel=$('#impressora');try{const r=await api('/kit/api/impressoras');
  if(!r.ativo){sel.innerHTML='<option value="">PrintNode não configurado</option>';return;}
  const salvo=localStorage.getItem('impressora')||'';
+ if(r.erro||!r.impressoras.length){sel.innerHTML=`<option value="">${r.erro?'PrintNode: erro '+r.erro.slice(0,60):'Nenhuma impressora nesta conta PrintNode'}</option>`;return;}
  sel.innerHTML='<option value="">— escolha —</option>'+r.impressoras.map(p=>`<option value="${p.id}" ${String(p.id)===salvo?'selected':''}>${p.nome} (${p.computador})${p.estado==='online'?'':' · '+p.estado}</option>`).join('');
  }catch(e){sel.innerHTML='<option value="">erro ao listar</option>';}
  sel.onchange=()=>{localStorage.setItem('impressora',sel.value);foco();};})();
