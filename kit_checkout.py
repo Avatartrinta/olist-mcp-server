@@ -93,9 +93,20 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
 
     # ------------------------------------------------------------------ util
     async def tiny(method, path, **kw):
+        for espera in (2, 4, 8, 15):  # 429 = limite de chamadas por minuto da Olist
+            try:
+                return await tiny_request(method, path, **kw)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code != 429:
+                    return await _erro_tiny(e, path)
+                await asyncio.sleep(espera)
         try:
             return await tiny_request(method, path, **kw)
         except httpx.HTTPStatusError as e:
+            return await _erro_tiny(e, path)
+
+    async def _erro_tiny(e, path):
+        if True:
             try:
                 corpo = e.response.json()
                 msg = corpo.get("mensagem") or corpo.get("message") or corpo
@@ -332,6 +343,23 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         agora = time.time()
         for sid in [k for k, t in em_uso.items() if agora - t > 180]:
             em_uso.pop(sid, None)
+        candidatas = await listar_pendentes()
+        candidatas = [c for c in candidatas if int(c["id"]) not in em_uso]
+        for sep in candidatas:
+            sid = int(sep["id"])
+            if sid in em_uso:
+                continue
+            det = await detalhe_sep(sid)
+            if so_um_kit(det.get("itens") or [], kit):
+                em_uso[sid] = agora
+                return sep
+        return None
+
+    lista_cache = {"em": 0.0, "itens": []}
+
+    async def listar_pendentes(forcar: bool = False) -> list[dict]:
+        if not forcar and time.time() - lista_cache["em"] < 45:
+            return lista_cache["itens"]
         ini = (hoje() - datetime.timedelta(days=FILA_DIAS)).isoformat()
         candidatas = []
         for situacao in (1, 4, 2):  # aguardando, em separação, separada
@@ -352,15 +380,30 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 if (pagina + 1) * 100 >= (r.get("paginacao") or {}).get("total", 0):
                     break
         candidatas.sort(key=lambda x: (x.get("dataCriacao") or "", int(x["id"])))
-        for sep in candidatas:
-            sid = int(sep["id"])
-            if sid in em_uso:
-                continue
-            det = await detalhe_sep(sid)
-            if so_um_kit(det.get("itens") or [], kit):
-                em_uso[sid] = agora
-                return sep
-        return None
+        lista_cache["em"], lista_cache["itens"] = time.time(), candidatas
+        return candidatas
+
+    aquecedor = {"task": None}
+
+    async def aquecer():
+        """Em segundo plano, deixa pronta a composição das separações pendentes,
+        devagar (1 chamada a cada 1,5 s) para não estourar o limite da Olist."""
+        while True:
+            try:
+                for sep in await listar_pendentes(forcar=True):
+                    if int(sep["id"]) not in det_cache:
+                        await detalhe_sep(int(sep["id"]))
+                        await asyncio.sleep(1.5)
+                vivos = {int(x["id"]) for x in lista_cache["itens"]}
+                for sid in [k for k in det_cache if k not in vivos]:
+                    det_cache.pop(sid, None)
+            except Exception as e:  # noqa: BLE001
+                print(f"checkout kit: aquecedor falhou: {e}", flush=True)
+            await asyncio.sleep(60)
+
+    def ligar_aquecedor():
+        if aquecedor["task"] is None or aquecedor["task"].done():
+            aquecedor["task"] = asyncio.create_task(aquecer())
 
     async def bipe_fila(kit: dict, operador: str, impressora=None) -> dict:
         sep = await proxima_da_fila(kit)
@@ -391,9 +434,11 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         finally:
             em_uso.pop(int(sep["id"]), None)
             det_cache.pop(int(sep["id"]), None)
+            lista_cache["itens"] = [x for x in lista_cache["itens"] if int(x["id"]) != int(sep["id"])]
 
     # --------------------------------------------------------------- handlers
     async def pagina(request: Request):
+        ligar_aquecedor()
         chave = request.query_params.get("chave", "")
         if chave:
             if not CHECKOUT_KEY or not secrets.compare_digest(chave, CHECKOUT_KEY):
