@@ -394,13 +394,13 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
 
     async def aquecer():
         """Em segundo plano, deixa pronta a composição das separações pendentes,
-        devagar (1 chamada a cada 1,5 s) para não estourar o limite da Olist."""
+        devagar (1 chamada a cada 4 s) para não estourar o limite da Olist."""
         while True:
             try:
                 for sep in await listar_pendentes(forcar=True):
                     if int(sep["id"]) not in det_cache:
                         await detalhe_sep(int(sep["id"]))
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(4)
                 vivos = {int(x["id"]) for x in lista_cache["itens"]}
                 for sid in [k for k in det_cache if k not in vivos]:
                     det_cache.pop(sid, None)
