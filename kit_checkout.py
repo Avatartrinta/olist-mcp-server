@@ -22,6 +22,7 @@ Rotas (todas sob /kit, protegidas por CHECKOUT_KEY):
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import io
 import zipfile
@@ -48,6 +49,9 @@ KIT_IDS = [
 OPERADORES = [x.strip() for x in os.environ.get("CHECKOUT_OPERADORES", "").split(",") if x.strip()]
 # "auto": põe a NF no agrupamento do dia e busca a etiqueta; "off": só marca embalado.
 MODO_EXPEDICAO = os.environ.get("CHECKOUT_EXPEDICAO", "auto")
+# PrintNode: imprime a etiqueta na Zebra de cada embalador (cada PC escolhe a sua).
+PRINTNODE_API_KEY = os.environ.get("PRINTNODE_API_KEY", "")
+PRINTNODE_URL = "https://api.printnode.com"
 # Quantos dias para trás o modo fila procura pedidos pendentes.
 FILA_DIAS = int(os.environ.get("CHECKOUT_FILA_DIAS", "3"))
 COOKIE = "kit_checkout"
@@ -194,7 +198,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(evento, ensure_ascii=False) + "\n")
 
-    async def etiqueta(pedido: dict, id_nf: int) -> dict:
+    async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None) -> dict:
         """Garante a NF num agrupamento do dia e devolve as URLs da etiqueta."""
         forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
         dia = hoje().isoformat()
@@ -265,7 +269,27 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     res["urls"].append(u)
         if zpl:
             res["zpl"] = "\n".join(zpl)
+        if impressora and PRINTNODE_API_KEY and (zpl or res["urls"]):
+            try:
+                await printnode(impressora, res, pedido)
+                res["impresso"] = True
+            except Exception as e:  # noqa: BLE001
+                res["avisoImpressao"] = f"PrintNode falhou: {e}"
         return res
+
+    async def printnode(impressora: int, res: dict, pedido: dict):
+        jobs = []
+        titulo = f"Etiqueta pedido {pedido.get('numeroPedido') or pedido.get('id')}"
+        if res.get("zpl"):
+            jobs.append({"contentType": "raw_base64",
+                         "content": base64.b64encode(res["zpl"].encode("utf-8")).decode()})
+        for u in res.get("urls") or []:
+            jobs.append({"contentType": "pdf_uri", "content": u})
+        async with httpx.AsyncClient(timeout=20, auth=(PRINTNODE_API_KEY, "")) as cli:
+            for j in jobs:
+                r = await cli.post(f"{PRINTNODE_URL}/printjobs",
+                                   json={"printerId": int(impressora), "title": titulo, "source": "Checkout de Kit PLIAR", **j})
+                r.raise_for_status()
 
 
     # ------------------------------------------------------------ modo fila
@@ -319,7 +343,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 return sep
         return None
 
-    async def bipe_fila(kit: dict, operador: str) -> dict:
+    async def bipe_fila(kit: dict, operador: str, impressora=None) -> dict:
         sep = await proxima_da_fila(kit)
         if not sep:
             raise CheckoutErro(f"Nenhum pedido pendente com só 1 {kit['sku']}. "
@@ -338,7 +362,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             if MODO_EXPEDICAO == "auto":
                 try:
                     resultado.update(await etiqueta({"id": venda.get("id"), "transportador": {"formaEnvio": sep.get("formaEnvio")}},
-                                                    int(sep["notaFiscal"]["id"])))
+                                                    int(sep["notaFiscal"]["id"]), impressora))
                 except CheckoutErro as e:
                     resultado["avisoEtiqueta"] = str(e)
             registrar({"operador": operador, "pedido": venda.get("numero"), "idPedido": venda.get("id"),
@@ -376,7 +400,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 operador = str(corpo.get("operador", "")).strip()
                 if not operador:
                     raise CheckoutErro("Escolha o nome de quem está embalando.")
-                return JSONResponse(await bipe_fila(kit_bipado, operador))
+                return JSONResponse(await bipe_fila(kit_bipado, operador, corpo.get("impressora")))
             achado = await achar_pedido(codigo)
             pedido = await tiny("GET", f"/pedidos/{achado['id']}")
             situacao = int(pedido.get("situacao", -1))
@@ -452,7 +476,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     resultado["avisoEtiqueta"] = "Pedido sem nota fiscal: embalado, mas sem etiqueta."
                 else:
                     try:
-                        resultado.update(await etiqueta(pedido, int(id_nf)))
+                        resultado.update(await etiqueta(pedido, int(id_nf), corpo.get("impressora")))
                     except CheckoutErro as e:
                         resultado["avisoEtiqueta"] = str(e)
             registrar({"operador": operador, "pedido": pedido.get("numeroPedido"), "idPedido": pedido["id"],
@@ -476,11 +500,26 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             id_nf = ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
             if not id_nf:
                 raise CheckoutErro("Pedido sem nota fiscal.")
-            return JSONResponse(await etiqueta(pedido, int(id_nf)))
+            return JSONResponse(await etiqueta(pedido, int(id_nf), corpo.get("impressora")))
         except CheckoutErro as e:
             return JSONResponse({"erro": str(e)}, status_code=400)
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
+
+    async def api_impressoras(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        if not PRINTNODE_API_KEY:
+            return JSONResponse({"ativo": False, "impressoras": []})
+        try:
+            async with httpx.AsyncClient(timeout=20, auth=(PRINTNODE_API_KEY, "")) as cli:
+                r = await cli.get(f"{PRINTNODE_URL}/printers")
+                r.raise_for_status()
+            lista = [{"id": p["id"], "nome": p.get("name", ""), "computador": (p.get("computer") or {}).get("name", ""),
+                      "estado": p.get("state", "")} for p in r.json()]
+            return JSONResponse({"ativo": True, "impressoras": lista})
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"ativo": True, "impressoras": [], "erro": str(e)})
 
     async def api_resumo(request: Request):
         if not autorizado(request):
@@ -506,6 +545,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         Route("/kit/api/concluir", api_concluir, methods=["POST"]),
         Route("/kit/api/etiqueta", api_etiqueta, methods=["POST"]),
         Route("/kit/api/resumo", api_resumo),
+        Route("/kit/api/impressoras", api_impressoras),
     ]
 
 
@@ -542,7 +582,7 @@ button.sec{background:#e4e7ec;color:var(--txt)}
 .hide{display:none}
 </style></head><body>
 <header><h1>Checkout de Kit · uma bipagem</h1>
-<div class="op">Embalando: <select id="operador"></select></div></header>
+<div class="op">Embalando: <select id="operador"></select> Impressora: <select id="impressora"><option value="">— carregando —</option></select></div></header>
 <main>
 <section class="card">
   <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 Kit 7? Bipe direto o código do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
@@ -583,12 +623,14 @@ async function zebra(zpl){
    if(r.ok)return true;}catch(e){}}
  return false;}
 async function imprimir(r){
+ if(r.impresso)return 'Etiqueta enviada para a impressora.';
+ const pre=r.avisoImpressao?r.avisoImpressao+'. ':'';
  (r.urls||[]).forEach(u=>window.open(u,'_blank'));
- if(r.zpl){if(await zebra(r.zpl))return 'Etiqueta enviada para a Zebra.';
+ if(r.zpl){if(await zebra(r.zpl))return pre+'Etiqueta enviada para a Zebra.';
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.zpl],{type:'text/plain'}));a.download='etiqueta.zpl';a.click();
-  return 'Não consegui falar com a Zebra (Zebra Browser Print aberto?). Baixei a etiqueta .zpl.';}
+  return pre+'Não consegui imprimir: baixei a etiqueta .zpl.';}
  return (r.urls&&r.urls.length)?'Etiqueta aberta.':'';}
-function temEtq(r){return (r.urls&&r.urls.length)||r.zpl;}
+function temEtq(r){return r.impresso||(r.urls&&r.urls.length)||r.zpl;}
 async function api(url,corpo){const r=await fetch(url,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json'},body:corpo?JSON.stringify(corpo):undefined});
  const j=await r.json().catch(()=>({erro:'Resposta inválida do servidor'}));if(!r.ok)throw new Error(j.erro||('Erro '+r.status));return j;}
 function reiniciar(){estado=null;contagem={};$('#cardPedido').classList.add('hide');$('#passo').textContent='Passo 1 · bipe o pedido (ou só o kit)';
@@ -604,7 +646,7 @@ async function bipar(cod){
  if(!$('#operador').value){aviso('Escolha primeiro quem está embalando (canto superior direito).','err');som(false);return;}
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
-  try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value});
+  try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value,impressora:$('#impressora').value});
    if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(temEtq(p)){t+=' '+(await imprimir(p))+' Cole no kit que você bipou.';}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,temEtq(p)?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
@@ -623,16 +665,22 @@ async function bipar(cod){
 async function concluir(){
  if(estado.jaEmbalado){aviso('Pedido já estava embalado. Use “Reimprimir etiqueta”.','warn');return;}
  aviso('Conferido ✔ Marcando embalado e buscando etiqueta…','ok');
- try{const r=await api('/kit/api/concluir',{idPedido:estado.idPedido,operador:$('#operador').value,bipes:contagem});
+ try{const r=await api('/kit/api/concluir',{idPedido:estado.idPedido,operador:$('#operador').value,bipes:contagem,impressora:$('#impressora').value});
   let t=`✔ Pedido ${r.numero} EMBALADO.`;
   if(temEtq(r)){t+=' '+(await imprimir(r))+` (agrupamento ${r.agrupamento}).`;}
   else if(r.avisoEtiqueta)t+=` Etiqueta: ${r.avisoEtiqueta}`;
   aviso(t,temEtq(r)?'ok':'warn');carregarResumo();if(temEtq(r))setTimeout(reiniciar,1500);else{estado.jaEmbalado=true;$('#btnEtq').classList.remove('hide');}
  }catch(e){aviso(e.message,'err');som(false);}}
-async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});aviso(await imprimir(r)||'Sem etiqueta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
+async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido,impressora:$('#impressora').value});aviso(await imprimir(r)||'Sem etiqueta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
 async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
  $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
 document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(e.target.tagName))foco();});
+(async()=>{const sel=$('#impressora');try{const r=await api('/kit/api/impressoras');
+ if(!r.ativo){sel.innerHTML='<option value="">PrintNode não configurado</option>';return;}
+ const salvo=localStorage.getItem('impressora')||'';
+ sel.innerHTML='<option value="">— escolha —</option>'+r.impressoras.map(p=>`<option value="${p.id}" ${String(p.id)===salvo?'selected':''}>${p.nome} (${p.computador})${p.estado==='online'?'':' · '+p.estado}</option>`).join('');
+ }catch(e){sel.innerHTML='<option value="">erro ao listar</option>';}
+ sel.onchange=()=>{localStorage.setItem('impressora',sel.value);foco();};})();
 carregarResumo();foco();
 </script></body></html>"""
