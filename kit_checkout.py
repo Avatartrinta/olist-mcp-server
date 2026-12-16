@@ -515,8 +515,10 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             async with httpx.AsyncClient(timeout=20, auth=(PRINTNODE_API_KEY, "")) as cli:
                 r = await cli.get(f"{PRINTNODE_URL}/printers")
                 r.raise_for_status()
+            todas = r.json()
+            zebras = [p for p in todas if "ZPL" in (p.get("name") or "").upper()]
             lista = [{"id": p["id"], "nome": p.get("name", ""), "computador": (p.get("computer") or {}).get("name", ""),
-                      "estado": p.get("state", "")} for p in r.json()]
+                      "estado": p.get("state", "")} for p in (zebras or todas)]
             return JSONResponse({"ativo": True, "impressoras": lista})
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"ativo": True, "impressoras": [], "erro": str(e)})
