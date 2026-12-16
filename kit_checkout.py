@@ -45,6 +45,8 @@ KIT_IDS = [
 OPERADORES = [x.strip() for x in os.environ.get("CHECKOUT_OPERADORES", "").split(",") if x.strip()]
 # "auto": põe a NF no agrupamento do dia e busca a etiqueta; "off": só marca embalado.
 MODO_EXPEDICAO = os.environ.get("CHECKOUT_EXPEDICAO", "auto")
+# Quantos dias para trás o modo fila procura pedidos pendentes.
+FILA_DIAS = int(os.environ.get("CHECKOUT_FILA_DIAS", "3"))
 COOKIE = "kit_checkout"
 BRT = datetime.timezone(datetime.timedelta(hours=-3))
 
@@ -225,6 +227,88 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
         return {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": urls}
 
+
+    # ------------------------------------------------------------ modo fila
+    det_cache: dict[int, dict] = {}
+    em_uso: dict[int, float] = {}  # separações reservadas por um bipe em andamento
+
+    async def detalhe_sep(sid: int) -> dict:
+        if sid not in det_cache:
+            det_cache[sid] = await tiny("GET", f"/separacao/{sid}")
+        return det_cache[sid]
+
+    def so_um_kit(itens: list[dict], kit: dict) -> bool:
+        qtd: dict[int, float] = {}
+        for it in itens:
+            pid = int(it["produto"]["id"])
+            qtd[pid] = qtd.get(pid, 0) + float(it["quantidade"])
+        return qtd == {pid: c["qtd"] for pid, c in kit["componentes"].items()}
+
+    async def proxima_da_fila(kit: dict) -> dict | None:
+        """Separação pendente mais antiga cujo pedido é exatamente 1 deste kit."""
+        agora = time.time()
+        for sid in [k for k, t in em_uso.items() if agora - t > 180]:
+            em_uso.pop(sid, None)
+        ini = (hoje() - datetime.timedelta(days=FILA_DIAS)).isoformat()
+        candidatas = []
+        for situacao in (1, 4, 2):  # aguardando, em separação, separada
+            for pagina in range(20):
+                r = await tiny("GET", "/separacao", params={"situacao": situacao, "dataInicial": ini,
+                                                           "dataFinal": hoje().isoformat(), "limit": 100,
+                                                           "offset": pagina * 100})
+                for sep in r.get("itens") or []:
+                    canal = ((sep.get("ecommerce") or {}).get("nome") or "")
+                    venda = sep.get("venda") or {}
+                    if not sep.get("formaEnvio") or "FBA" in canal.upper():
+                        continue
+                    if int(venda.get("situacao") or 0) in (2, 5, 6):  # cancelado, enviado, entregue
+                        continue
+                    if not (sep.get("notaFiscal") or {}).get("id"):
+                        continue
+                    candidatas.append(sep)
+                if (pagina + 1) * 100 >= (r.get("paginacao") or {}).get("total", 0):
+                    break
+        candidatas.sort(key=lambda x: (x.get("dataCriacao") or "", int(x["id"])))
+        for sep in candidatas:
+            sid = int(sep["id"])
+            if sid in em_uso:
+                continue
+            det = await detalhe_sep(sid)
+            if so_um_kit(det.get("itens") or [], kit):
+                em_uso[sid] = agora
+                return sep
+        return None
+
+    async def bipe_fila(kit: dict, operador: str) -> dict:
+        sep = await proxima_da_fila(kit)
+        if not sep:
+            raise CheckoutErro(f"Nenhum pedido pendente com só 1 {kit['sku']}. "
+                               "Se o pedido tem outras peças, bipe o pedido primeiro.")
+        try:
+            venda = sep.get("venda") or {}
+            atual = await tiny("GET", f"/separacao/{sep['id']}")
+            if str(atual.get("situacao")) == "3":
+                raise CheckoutErro("Esse pedido acabou de ser embalado por outra pessoa. Bipe de novo.")
+            await tiny("PUT", f"/separacao/{sep['id']}/situacao", json={"situacao": 3})
+            resultado = {"ok": True, "fila": True, "numero": venda.get("numero"),
+                         "canal": (sep.get("ecommerce") or {}).get("nome", ""),
+                         "formaEnvio": (sep.get("formaEnvio") or {}).get("nome", ""),
+                         "cliente": (sep.get("cliente") or {}).get("nome", ""),
+                         "kit": kit["sku"], "idPedido": venda.get("id")}
+            if MODO_EXPEDICAO == "auto":
+                try:
+                    resultado.update(await etiqueta({"transportador": {"formaEnvio": sep.get("formaEnvio")}},
+                                                    int(sep["notaFiscal"]["id"])))
+                except CheckoutErro as e:
+                    resultado["avisoEtiqueta"] = str(e)
+            registrar({"operador": operador, "pedido": venda.get("numero"), "idPedido": venda.get("id"),
+                       "idSeparacao": sep["id"], "canal": resultado["canal"], "kits": {kit["sku"]: 1},
+                       "pecasAvulsas": 0, "etiqueta": bool(resultado.get("urls")), "modo": "fila"})
+            return resultado
+        finally:
+            em_uso.pop(int(sep["id"]), None)
+            det_cache.pop(int(sep["id"]), None)
+
     # --------------------------------------------------------------- handlers
     async def pagina(request: Request):
         chave = request.query_params.get("chave", "")
@@ -246,7 +330,14 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             return sem_acesso()
         try:
             corpo = await request.json()
-            achado = await achar_pedido(str(corpo.get("codigo", "")))
+            codigo = re.sub(r"\s", "", str(corpo.get("codigo", "")))
+            kit_bipado = next((k for k in await kits() if k["gtin"] and k["gtin"] == codigo), None)
+            if kit_bipado:
+                operador = str(corpo.get("operador", "")).strip()
+                if not operador:
+                    raise CheckoutErro("Escolha o nome de quem está embalando.")
+                return JSONResponse(await bipe_fila(kit_bipado, operador))
+            achado = await achar_pedido(codigo)
             pedido = await tiny("GET", f"/pedidos/{achado['id']}")
             situacao = int(pedido.get("situacao", -1))
             if situacao == 2:
@@ -414,8 +505,8 @@ button.sec{background:#e4e7ec;color:var(--txt)}
 <div class="op">Embalando: <select id="operador"></select></div></header>
 <main>
 <section class="card">
-  <p class="passo" id="passo">Passo 1 · bipe o pedido</p>
-  <input id="scan" autocomplete="off" placeholder="Bipe o pedido (número, nº do marketplace ou chave da NF)">
+  <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 Kit 7? Bipe direto o código do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
+  <input id="scan" autocomplete="off" placeholder="Bipe o pedido ou o código do kit">
 </section>
 <div id="aviso"></div>
 <section class="card hide" id="cardPedido">
@@ -445,8 +536,8 @@ function foco(){setTimeout(()=>$('#scan').focus(),30)}
   localStorage.setItem('operador',sel.value);foco();};})();
 async function api(url,corpo){const r=await fetch(url,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json'},body:corpo?JSON.stringify(corpo):undefined});
  const j=await r.json().catch(()=>({erro:'Resposta inválida do servidor'}));if(!r.ok)throw new Error(j.erro||('Erro '+r.status));return j;}
-function reiniciar(){estado=null;contagem={};$('#cardPedido').classList.add('hide');$('#passo').textContent='Passo 1 · bipe o pedido';
- $('#scan').placeholder='Bipe o pedido (número, nº do marketplace ou chave da NF)';$('#scan').value='';foco();}
+function reiniciar(){estado=null;contagem={};$('#cardPedido').classList.add('hide');$('#passo').textContent='Passo 1 · bipe o pedido (ou só o kit)';
+ $('#scan').placeholder='Bipe o pedido ou o código do kit';$('#scan').value='';foco();}
 function desenhar(){const p=estado;
  $('#dadosPedido').innerHTML=`<div>Pedido <b>${p.numero}</b></div><div>${p.canal} · ${p.formaEnvio}</div><div>${p.situacaoPedido}${p.situacaoSeparacao?' · Separação: '+p.situacaoSeparacao:''}</div>`;
  $('#lista').innerHTML=p.bipes.map(b=>{const n=contagem[b.codigo||b.sku]||0,ok=n>=b.qtd;
@@ -458,7 +549,8 @@ async function bipar(cod){
  if(!$('#operador').value){aviso('Escolha primeiro quem está embalando (canto superior direito).','err');som(false);return;}
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
-  try{const p=await api('/kit/api/pedido',{codigo:cod});
+  try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value});
+   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(p.urls&&p.urls.length){t+=' Etiqueta aberta: cole no kit que você bipou.';p.urls.forEach(u=>window.open(u,'_blank'));}else if(p.avisoEtiqueta)t+=' Etiqueta: '+p.avisoEtiqueta;aviso(t,p.urls&&p.urls.length?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
    $('#passo').textContent='Passo 2 · bipe o EAN do kit';$('#scan').placeholder='Bipe o código de barras do kit';desenhar();
