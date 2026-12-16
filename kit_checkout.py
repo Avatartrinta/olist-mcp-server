@@ -64,6 +64,25 @@ SITUACAO_PEDIDO = {
 SITUACAO_SEPARACAO = {"1": "Aguardando separação", "2": "Separada", "3": "Embalada", "4": "Em separação"}
 
 
+def zpl_compativel(zpl: str) -> str:
+    """A Shopee manda ~DG com gráfico Z64 (compactado), que algumas Zebras
+    (ex.: ZD220) recebem mas não imprimem. Converte para ^GFA em hexa puro,
+    que toda Zebra ZPL imprime."""
+    m = re.search(r"~DG(\S+?),(\d+),(\d+),:Z64:([A-Za-z0-9+/=]+):[0-9A-Fa-f]+", zpl)
+    if not m:
+        return zpl
+    import zlib
+    try:
+        dados = zlib.decompress(base64.b64decode(m.group(4)))
+    except Exception:  # noqa: BLE001
+        return zpl
+    larg = int(m.group(3))
+    total = len(dados)
+    altura = total // larg
+    return (f"^XA^PW{larg * 8}^LL{altura}^LH0,0^FO0,0"
+            f"^GFA,{total},{total},{larg},{dados.hex().upper()}^FS^PQ1^XZ")
+
+
 class CheckoutErro(Exception):
     pass
 
@@ -262,9 +281,9 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                             if dado[:4] == b"%PDF":
                                 res["urls"].append(u)
                                 break
-                            zpl.append(dado.decode("utf-8", "replace"))
+                            zpl.append(zpl_compativel(dado.decode("utf-8", "replace")))
                 elif b"^XA" in corpo[:2000]:
-                    zpl.append(corpo.decode("utf-8", "replace"))
+                    zpl.append(zpl_compativel(corpo.decode("utf-8", "replace")))
                 else:
                     res["urls"].append(u)
         if zpl:
