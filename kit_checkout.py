@@ -495,7 +495,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             return sem_acesso()
         corpo = await request.json()
         try:
-            pedido = await tiny("GET", f"/pedidos/{int(corpo['idPedido'])}")
+            id_ped = corpo.get("idPedido") or (await achar_pedido(str(corpo.get("codigo", ""))))["id"]
+            pedido = await tiny("GET", f"/pedidos/{int(id_ped)}")
             sep = await achar_separacao(pedido)
             id_nf = ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
             if not id_nf:
@@ -589,6 +590,7 @@ button.sec{background:#e4e7ec;color:var(--txt)}
 <section class="card">
   <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 Kit 7? Bipe direto o código do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
   <input id="scan" autocomplete="off" placeholder="Bipe o pedido ou o código do kit">
+  <div class="acoes"><button class="sec" onclick="reimprimirCodigo()">🖨 Reimprimir etiqueta</button><span class="hist" id="ultimo"></span></div>
 </section>
 <div id="aviso"></div>
 <section class="card hide" id="cardPedido">
@@ -649,7 +651,7 @@ async function bipar(cod){
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
   try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value,impressora:$('#impressora').value});
-   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(temEtq(p)){t+=' '+(await imprimir(p))+' Cole no kit que você bipou.';}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,temEtq(p)?'ok':'warn');som(true);carregarResumo();return;}
+   if(p.fila){marcarUltimo(p.idPedido,p.numero);let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(temEtq(p)){t+=' '+(await imprimir(p))+' Cole no kit que você bipou.';}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,temEtq(p)?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
    $('#passo').textContent='Passo 2 · bipe o EAN do kit';$('#scan').placeholder='Bipe o código de barras do kit';desenhar();
@@ -668,12 +670,19 @@ async function concluir(){
  if(estado.jaEmbalado){aviso('Pedido já estava embalado. Use “Reimprimir etiqueta”.','warn');return;}
  aviso('Conferido ✔ Marcando embalado e buscando etiqueta…','ok');
  try{const r=await api('/kit/api/concluir',{idPedido:estado.idPedido,operador:$('#operador').value,bipes:contagem,impressora:$('#impressora').value});
-  let t=`✔ Pedido ${r.numero} EMBALADO.`;
+  let t=`✔ Pedido ${r.numero} EMBALADO.`;marcarUltimo(estado.idPedido,r.numero);
   if(temEtq(r)){t+=' '+(await imprimir(r))+` (agrupamento ${r.agrupamento}).`;}
   else if(r.avisoEtiqueta)t+=` Etiqueta: ${r.avisoEtiqueta}`;
   aviso(t,temEtq(r)?'ok':'warn');carregarResumo();if(temEtq(r))setTimeout(reiniciar,1500);else{estado.jaEmbalado=true;$('#btnEtq').classList.remove('hide');}
  }catch(e){aviso(e.message,'err');som(false);}}
 async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido,impressora:$('#impressora').value});aviso(await imprimir(r)||'Sem etiqueta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
+let ultimoPedido=null;
+function marcarUltimo(id,num){if(!id)return;ultimoPedido=id;$('#ultimo').textContent='Último embalado: pedido '+num+' (o botão reimprime este se o campo estiver vazio)';}
+async function reimprimirCodigo(){const v=$('#scan').value.trim();$('#scan').value='';
+ const corpo=v?{codigo:v}:(ultimoPedido?{idPedido:ultimoPedido}:null);
+ if(!corpo){aviso('Digite ou bipe o número do pedido no campo e clique em Reimprimir.','warn');foco();return;}
+ corpo.impressora=$('#impressora').value;aviso('Buscando etiqueta…','warn');
+ try{const r=await api('/kit/api/etiqueta',corpo);aviso(await imprimir(r)||'Sem etiqueta.','ok');}catch(e){aviso(e.message,'err');}foco();}
 async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
  $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
