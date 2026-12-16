@@ -564,7 +564,7 @@ PAGINA = r"""<!DOCTYPE html>
 header{display:flex;align-items:center;gap:16px;padding:14px 24px;background:#111827;color:#fff}
 header h1{font-size:20px;margin:0;font-weight:650}header .op{margin-left:auto;display:flex;gap:8px;align-items:center}
 select,input{font-size:18px;padding:10px 12px;border:2px solid #d0d5dd;border-radius:10px}
-header select{font-size:16px;padding:6px 10px}
+header select{font-size:16px;padding:6px 10px;max-width:300px}
 main{max-width:980px;margin:24px auto;padding:0 16px;display:grid;gap:16px}
 .card{background:var(--card);border-radius:14px;padding:20px 24px;box-shadow:0 1px 3px rgba(16,24,40,.08)}
 .passo{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:0 0 8px}
@@ -647,6 +647,7 @@ function desenhar(){const p=estado;
   <div class="cont">${n}/${b.qtd}</div></div>`}).join('');}
 function completo(){return estado.bipes.every(b=>(contagem[b.codigo||b.sku]||0)>=b.qtd);}
 async function bipar(cod){
+ if(semImpressora())return;
  if(!$('#operador').value){aviso('Escolha primeiro quem está embalando (canto superior direito).','err');som(false);return;}
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
@@ -678,7 +679,9 @@ async function concluir(){
 async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido,impressora:$('#impressora').value});aviso(await imprimir(r)||'Sem etiqueta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
 let ultimoPedido=null;
 function marcarUltimo(id,num){if(!id)return;ultimoPedido=id;$('#ultimo').textContent='Último embalado: pedido '+num+' (o botão reimprime este se o campo estiver vazio)';}
-async function reimprimirCodigo(){const v=$('#scan').value.trim();$('#scan').value='';
+let pnAtivo=false;
+function semImpressora(){if(pnAtivo&&!$('#impressora').value){aviso('Escolha a impressora (Zebra desta mesa) no canto superior direito.','err');som(false);return true;}return false;}
+async function reimprimirCodigo(){if(semImpressora())return;const v=$('#scan').value.trim();$('#scan').value='';
  const corpo=v?{codigo:v}:(ultimoPedido?{idPedido:ultimoPedido}:null);
  if(!corpo){aviso('Digite ou bipe o número do pedido no campo e clique em Reimprimir.','warn');foco();return;}
  corpo.impressora=$('#impressora').value;aviso('Buscando etiqueta…','warn');
@@ -688,7 +691,7 @@ async function carregarResumo(){try{const r=await api('/kit/api/resumo');const o
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
 document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(e.target.tagName))foco();});
 (async()=>{const sel=$('#impressora');try{const r=await api('/kit/api/impressoras');
- if(!r.ativo){sel.innerHTML='<option value="">PrintNode não configurado</option>';return;}
+ pnAtivo=!!r.ativo;if(!r.ativo){sel.innerHTML='<option value="">PrintNode não configurado</option>';return;}
  const salvo=localStorage.getItem('impressora')||'';
  if(r.erro||!r.impressoras.length){sel.innerHTML=`<option value="">${r.erro?'PrintNode: erro '+r.erro.slice(0,60):'Nenhuma impressora nesta conta PrintNode'}</option>`;return;}
  sel.innerHTML='<option value="">— escolha —</option>'+r.impressoras.map(p=>`<option value="${p.id}" ${String(p.id)===salvo?'selected':''}>${p.nome} (${p.computador})${p.estado==='online'?'':' · '+p.estado}</option>`).join('');
