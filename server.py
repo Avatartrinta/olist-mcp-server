@@ -45,6 +45,8 @@ from starlette.routing import Route
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+import kit_checkout
+
 # --------------------------------------------------------------------------
 # Configuração
 # --------------------------------------------------------------------------
@@ -97,7 +99,17 @@ async def _exchange_code_for_tokens(code: str):
         _save_tokens(resp.json())
 
 
+_REFRESH_LOCK = asyncio.Lock()
+
+
 async def _refresh_tokens():
+    # Uma renovação por vez: o checkout de kits e o MCP podem pedir token juntos,
+    # e duas renovações paralelas podem invalidar o refresh_token uma da outra.
+    async with _REFRESH_LOCK:
+        return await _refresh_tokens_sem_lock()
+
+
+async def _refresh_tokens_sem_lock():
     tokens = _load_tokens()
     if not tokens or "refresh_token" not in tokens:
         raise RuntimeError(
@@ -927,6 +939,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.url.path in PUBLIC_PATHS:
             return await call_next(request)
+        # O checkout de kits tem a própria chave (CHECKOUT_KEY), verificada nas rotas.
+        if request.url.path == "/kit" or request.url.path.startswith("/kit/"):
+            return await call_next(request)
         if not MCP_SECRET:
             return PlainTextResponse(
                 "MCP_SECRET não configurado no servidor.", status_code=500
@@ -981,6 +996,7 @@ app = Starlette(
         Route("/oauth/token", oauth_token, methods=["POST"]),
         Route("/.well-known/oauth-authorization-server", oauth_metadata),
         Route("/.well-known/oauth-protected-resource", oauth_protected_resource),
+        *kit_checkout.build_routes(_tiny_request, DATA_DIR),
     ],
     lifespan=lifespan,
 )

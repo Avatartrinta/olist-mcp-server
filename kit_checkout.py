@@ -1,0 +1,491 @@
+"""Checkout de kit com uma bipagem (PLIAR).
+
+Tela para a bancada de expedição: o operador bipa o pedido, bipa o EAN do kit
+pronto (uma vez por kit) e o app:
+  1. confere que os itens do pedido (que chegam desmembrados em peças) batem
+     com a composição do kit cadastrado no Olist;
+  2. marca a separação do pedido como "Embalada" no Olist;
+  3. coloca a nota no agrupamento de expedição do dia daquela forma de envio
+     (ou cria um) e busca a etiqueta do marketplace para imprimir.
+
+Nada muda na nota fiscal (continua item por item) nem no estoque (continua
+baixando por componente): o app só substitui a bipagem peça por peça.
+
+Rotas (todas sob /kit, protegidas por CHECKOUT_KEY):
+  GET  /kit                 tela
+  POST /kit/api/pedido      {codigo}  -> o que precisa ser bipado
+  POST /kit/api/concluir    {idPedido, idSeparacao, operador, bipes}
+  POST /kit/api/etiqueta    {idPedido} -> reimprimir etiqueta
+  GET  /kit/api/resumo      contagem do dia por operador
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.routing import Route
+
+CHECKOUT_KEY = os.environ.get("CHECKOUT_KEY", "")
+# IDs dos produtos tipo K (kits) liberados para checkout de uma bipagem.
+# Padrão: Kit 7 Branco (KIT-052-BR) e Kit 7 Preto (KIT-052-PT).
+KIT_IDS = [
+    int(x)
+    for x in os.environ.get("CHECKOUT_KITS", "846770363,846771056").replace(" ", "").split(",")
+    if x
+]
+OPERADORES = [x.strip() for x in os.environ.get("CHECKOUT_OPERADORES", "").split(",") if x.strip()]
+# "auto": põe a NF no agrupamento do dia e busca a etiqueta; "off": só marca embalado.
+MODO_EXPEDICAO = os.environ.get("CHECKOUT_EXPEDICAO", "auto")
+COOKIE = "kit_checkout"
+BRT = datetime.timezone(datetime.timedelta(hours=-3))
+
+SITUACAO_PEDIDO = {
+    0: "Em aberto", 1: "Faturado", 2: "Cancelado", 3: "Aprovado", 4: "Preparando envio",
+    5: "Enviado", 6: "Entregue", 7: "Pronto para envio", 8: "Dados incompletos", 9: "Não entregue",
+}
+SITUACAO_SEPARACAO = {"1": "Aguardando separação", "2": "Separada", "3": "Embalada", "4": "Em separação"}
+
+
+class CheckoutErro(Exception):
+    pass
+
+
+def build_routes(tiny_request, data_dir: Path) -> list[Route]:
+    log_path = data_dir / "checkout_kit_log.jsonl"
+    cache: dict = {"kits": None, "kits_em": 0.0, "gtin": {}}
+
+    # ------------------------------------------------------------------ util
+    async def tiny(method, path, **kw):
+        try:
+            return await tiny_request(method, path, **kw)
+        except httpx.HTTPStatusError as e:
+            try:
+                corpo = e.response.json()
+                msg = corpo.get("mensagem") or corpo.get("message") or corpo
+                if isinstance(corpo.get("detalhes"), list) and corpo["detalhes"]:
+                    msg = f"{msg} {corpo['detalhes']}"
+            except Exception:  # noqa: BLE001
+                msg = e.response.text[:300]
+            raise CheckoutErro(f"Olist respondeu {e.response.status_code} em {path}: {msg}") from e
+
+    def hoje() -> datetime.date:
+        return datetime.datetime.now(BRT).date()
+
+    def autorizado(request: Request) -> bool:
+        if not CHECKOUT_KEY:
+            return False
+        dado = request.cookies.get(COOKIE) or request.headers.get("x-checkout-key", "")
+        return secrets.compare_digest(dado, CHECKOUT_KEY)
+
+    def sem_acesso():
+        if not CHECKOUT_KEY:
+            return JSONResponse({"erro": "CHECKOUT_KEY não configurada no servidor."}, status_code=500)
+        return JSONResponse({"erro": "Acesso negado. Abra o link com a chave da bancada."}, status_code=401)
+
+    async def kits() -> list[dict]:
+        if cache["kits"] is not None and time.time() - cache["kits_em"] < 600:
+            return cache["kits"]
+        lista = []
+        for kid in KIT_IDS:
+            p = await tiny("GET", f"/produtos/{kid}")
+            comp = {int(c["produto"]["id"]): {"qtd": float(c["quantidade"]), "sku": c["produto"]["sku"],
+                                              "descricao": c["produto"]["descricao"]}
+                    for c in (p.get("kit") or [])}
+            if not comp:
+                continue
+            lista.append({"id": kid, "sku": p.get("sku", ""), "descricao": p.get("descricao", ""),
+                          "gtin": (p.get("gtin") or "").strip(), "componentes": comp})
+        cache["kits"], cache["kits_em"] = lista, time.time()
+        return lista
+
+    async def gtin_produto(pid: int) -> str:
+        if pid not in cache["gtin"]:
+            p = await tiny("GET", f"/produtos/{pid}")
+            cache["gtin"][pid] = (p.get("gtin") or "").strip()
+        return cache["gtin"][pid]
+
+    async def achar_pedido(codigo: str) -> dict:
+        codigo = re.sub(r"\s", "", codigo)
+        if not codigo:
+            raise CheckoutErro("Bipe ou digite o número do pedido.")
+        so_digitos = re.sub(r"\D", "", codigo)
+        tentativas = []
+        if len(so_digitos) == 44:  # chave de acesso da NF-e: nNF nas posições 26-34
+            tentativas.append(("nf", str(int(so_digitos[25:34]))))
+        elif so_digitos == codigo and len(codigo) <= 7:
+            tentativas.append(("numero", codigo))
+            tentativas.append(("nf", codigo))
+        else:
+            tentativas.append(("ecommerce", codigo))
+        for tipo, valor in tentativas:
+            if tipo == "numero":
+                r = await tiny("GET", "/pedidos", params={"numero": valor})
+                if r.get("itens"):
+                    return r["itens"][0]
+            elif tipo == "ecommerce":
+                r = await tiny("GET", "/pedidos", params={"numeroPedidoEcommerce": valor})
+                if r.get("itens"):
+                    return r["itens"][0]
+            elif tipo == "nf":
+                r = await tiny("GET", "/notas", params={"numero": valor, "tipo": "S"})
+                for nf in r.get("itens") or []:
+                    origem = nf.get("origem") or {}
+                    if origem.get("tipo") == "venda" and origem.get("id"):
+                        return {"id": int(origem["id"])}
+        raise CheckoutErro(f"Não achei pedido para o código {codigo}.")
+
+    def montar_kits(itens: list[dict], lista_kits: list[dict]):
+        """Reconhece quantos kits completos existem nos itens desmembrados."""
+        saldo: dict[int, float] = {}
+        info: dict[int, dict] = {}
+        for it in itens:
+            pid = int(it["produto"]["id"])
+            saldo[pid] = saldo.get(pid, 0) + float(it["quantidade"])
+            info[pid] = it["produto"]
+        achados = []
+        for kit in lista_kits:
+            n = min(int(saldo.get(pid, 0) // c["qtd"]) for pid, c in kit["componentes"].items())
+            if n > 0:
+                for pid, c in kit["componentes"].items():
+                    saldo[pid] -= c["qtd"] * n
+                achados.append({"kit": kit, "qtd": n})
+        sobras = [{"id": pid, "sku": info[pid].get("sku", ""), "descricao": info[pid].get("descricao", ""),
+                   "qtd": q} for pid, q in saldo.items() if q > 0]
+        return achados, sobras
+
+    async def achar_separacao(pedido: dict) -> dict | None:
+        forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
+        data_pedido = pedido.get("data") or hoje().isoformat()
+        try:
+            ini = datetime.date.fromisoformat(data_pedido) - datetime.timedelta(days=1)
+        except ValueError:
+            ini = hoje() - datetime.timedelta(days=7)
+        params = {"dataInicial": ini.isoformat(), "dataFinal": hoje().isoformat(), "limit": 100}
+        if forma:
+            params["idFormaEnvio"] = forma
+        for pagina in range(10):
+            params["offset"] = pagina * 100
+            r = await tiny("GET", "/separacao", params=params)
+            for s in r.get("itens") or []:
+                if int((s.get("venda") or {}).get("id") or 0) == int(pedido["id"]) or \
+                        int(s.get("idOrigemVinc") or 0) == int(pedido["id"]):
+                    return s
+            total = (r.get("paginacao") or {}).get("total", 0)
+            if (pagina + 1) * 100 >= total:
+                break
+        return None
+
+    def registrar(evento: dict):
+        evento["em"] = datetime.datetime.now(BRT).isoformat(timespec="seconds")
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(evento, ensure_ascii=False) + "\n")
+
+    async def etiqueta(pedido: dict, id_nf: int) -> dict:
+        """Garante a NF num agrupamento do dia e devolve as URLs da etiqueta."""
+        forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
+        dia = hoje().isoformat()
+        r = await tiny("GET", "/expedicao", params={"dataInicial": dia, "dataFinal": dia, "limit": 100})
+        agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
+        agrupamentos.sort(key=lambda a: int(a["id"]), reverse=True)
+
+        def exp_da_nf(det):
+            for e in det.get("expedicoes") or []:
+                if int(e.get("idObjeto") or 0) == id_nf or int((e.get("notaFiscal") or {}).get("id") or 0) == id_nf:
+                    return e
+            return None
+
+        alvo = exp = None
+        for a in agrupamentos:  # a NF já pode estar num agrupamento
+            det = await tiny("GET", f"/expedicao/{a['id']}")
+            exp = exp_da_nf(det)
+            if exp:
+                alvo = a
+                break
+        if not exp:
+            if agrupamentos:
+                alvo = agrupamentos[0]
+                await tiny("POST", f"/expedicao/{alvo['id']}/origens", json={"idsNotasFiscais": [id_nf]})
+            else:
+                criado = await tiny("POST", "/expedicao", json={"idsNotasFiscais": [id_nf]})
+                alvo = {"id": criado["id"], "identificacao": ""}
+            det = await tiny("GET", f"/expedicao/{alvo['id']}")
+            exp = exp_da_nf(det)
+            alvo["identificacao"] = det.get("identificacao", alvo.get("identificacao", ""))
+            if not exp:
+                raise CheckoutErro("A nota entrou no agrupamento mas não achei a expedição dela.")
+        urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
+        return {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": urls}
+
+    # --------------------------------------------------------------- handlers
+    async def pagina(request: Request):
+        chave = request.query_params.get("chave", "")
+        if chave:
+            if not CHECKOUT_KEY or not secrets.compare_digest(chave, CHECKOUT_KEY):
+                return HTMLResponse("<h2>Chave inválida.</h2>", status_code=401)
+            resp = RedirectResponse("/kit", status_code=303)
+            resp.set_cookie(COOKIE, chave, max_age=60 * 60 * 24 * 365, httponly=True,
+                            secure=True, samesite="strict")
+            return resp
+        if not autorizado(request):
+            return HTMLResponse("<h2>Abra o link da bancada (com a chave) para acessar o checkout de kits.</h2>",
+                                status_code=401)
+        html = PAGINA.replace("__OPERADORES__", json.dumps(OPERADORES, ensure_ascii=False))
+        return HTMLResponse(html)
+
+    async def api_pedido(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        try:
+            corpo = await request.json()
+            achado = await achar_pedido(str(corpo.get("codigo", "")))
+            pedido = await tiny("GET", f"/pedidos/{achado['id']}")
+            situacao = int(pedido.get("situacao", -1))
+            if situacao == 2:
+                raise CheckoutErro(f"Pedido {pedido['numeroPedido']} está CANCELADO. Não embale.")
+            lista_kits = await kits()
+            achados, sobras = montar_kits(pedido.get("itens") or [], lista_kits)
+            base = {
+                "idPedido": pedido["id"], "numero": pedido.get("numeroPedido"),
+                "canal": (pedido.get("ecommerce") or {}).get("nome", ""),
+                "numeroEcommerce": (pedido.get("ecommerce") or {}).get("numeroPedidoEcommerce", ""),
+                "formaEnvio": ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("nome", ""),
+                "situacaoPedido": SITUACAO_PEDIDO.get(situacao, str(situacao)),
+            }
+            if not achados:
+                base["semKit"] = True
+                return JSONResponse(base)
+            bipes = [{"codigo": a["kit"]["gtin"], "sku": a["kit"]["sku"], "descricao": a["kit"]["descricao"],
+                      "qtd": a["qtd"], "tipo": "kit",
+                      "pecas": [f"{int(c['qtd'])}x {c['descricao']}" for c in a["kit"]["componentes"].values()]}
+                     for a in achados]
+            for s in sobras:
+                bipes.append({"codigo": await gtin_produto(s["id"]), "sku": s["sku"], "descricao": s["descricao"],
+                              "qtd": s["qtd"], "tipo": "peca"})
+            sep = await achar_separacao(pedido)
+            base.update({
+                "bipes": bipes,
+                "idSeparacao": sep["id"] if sep else None,
+                "situacaoSeparacao": SITUACAO_SEPARACAO.get(str(sep["situacao"]), sep["situacao"]) if sep else None,
+                "jaEmbalado": bool(sep and str(sep["situacao"]) == "3"),
+                "idNotaFiscal": ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal") or None,
+            })
+            return JSONResponse(base)
+        except CheckoutErro as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
+
+    async def api_concluir(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        corpo = await request.json()
+        operador = str(corpo.get("operador", "")).strip()
+        try:
+            if not operador:
+                raise CheckoutErro("Escolha o nome de quem está embalando.")
+            pedido = await tiny("GET", f"/pedidos/{int(corpo['idPedido'])}")
+            if int(pedido.get("situacao", -1)) == 2:
+                raise CheckoutErro("Pedido cancelado. Não embale.")
+            achados, sobras = montar_kits(pedido.get("itens") or [], await kits())
+            if not achados:
+                raise CheckoutErro("Este pedido não tem kit cadastrado no app.")
+            # confere de novo, no servidor, o que foi bipado
+            esperado: dict[str, float] = {}
+            for a in achados:
+                esperado[a["kit"]["gtin"] or a["kit"]["sku"]] = esperado.get(a["kit"]["gtin"] or a["kit"]["sku"], 0) + a["qtd"]
+            for s in sobras:
+                cod = await gtin_produto(s["id"]) or s["sku"]
+                esperado[cod] = esperado.get(cod, 0) + s["qtd"]
+            bipado = {str(k): float(v) for k, v in (corpo.get("bipes") or {}).items()}
+            faltando = {k: v - bipado.get(k, 0) for k, v in esperado.items() if bipado.get(k, 0) < v}
+            if faltando:
+                raise CheckoutErro(f"Ainda falta bipar: {faltando}")
+            sep = await achar_separacao(pedido)
+            if not sep:
+                raise CheckoutErro("Não achei a separação deste pedido no Olist (a NF já foi emitida?).")
+            if str(sep["situacao"]) != "3":
+                await tiny("PUT", f"/separacao/{sep['id']}/situacao", json={"situacao": 3})
+            resultado = {"ok": True, "numero": pedido.get("numeroPedido"), "embalado": True}
+            id_nf = (sep.get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
+            if MODO_EXPEDICAO == "auto":
+                if not id_nf:
+                    resultado["avisoEtiqueta"] = "Pedido sem nota fiscal: embalado, mas sem etiqueta."
+                else:
+                    try:
+                        resultado.update(await etiqueta(pedido, int(id_nf)))
+                    except CheckoutErro as e:
+                        resultado["avisoEtiqueta"] = str(e)
+            registrar({"operador": operador, "pedido": pedido.get("numeroPedido"), "idPedido": pedido["id"],
+                       "idSeparacao": sep["id"], "canal": (pedido.get("ecommerce") or {}).get("nome", ""),
+                       "kits": {a["kit"]["sku"]: a["qtd"] for a in achados},
+                       "pecasAvulsas": sum(s["qtd"] for s in sobras),
+                       "etiqueta": bool(resultado.get("urls"))})
+            return JSONResponse(resultado)
+        except CheckoutErro as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
+
+    async def api_etiqueta(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        corpo = await request.json()
+        try:
+            pedido = await tiny("GET", f"/pedidos/{int(corpo['idPedido'])}")
+            sep = await achar_separacao(pedido)
+            id_nf = ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
+            if not id_nf:
+                raise CheckoutErro("Pedido sem nota fiscal.")
+            return JSONResponse(await etiqueta(pedido, int(id_nf)))
+        except CheckoutErro as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
+
+    async def api_resumo(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        dia = request.query_params.get("dia") or hoje().isoformat()
+        por_operador: dict[str, dict] = {}
+        if log_path.exists():
+            for linha in log_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    ev = json.loads(linha)
+                except ValueError:
+                    continue
+                if not ev.get("em", "").startswith(dia):
+                    continue
+                o = por_operador.setdefault(ev.get("operador", "?"), {"pedidos": 0, "kits": 0})
+                o["pedidos"] += 1
+                o["kits"] += sum(ev.get("kits", {}).values())
+        return JSONResponse({"dia": dia, "operadores": por_operador})
+
+    return [
+        Route("/kit", pagina),
+        Route("/kit/api/pedido", api_pedido, methods=["POST"]),
+        Route("/kit/api/concluir", api_concluir, methods=["POST"]),
+        Route("/kit/api/etiqueta", api_etiqueta, methods=["POST"]),
+        Route("/kit/api/resumo", api_resumo),
+    ]
+
+
+PUBLIC_PREFIX = "/kit"
+
+PAGINA = r"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Checkout de Kit · PLIAR</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--txt:#1d2330;--mut:#667085;--ok:#12805c;--okbg:#e7f6ef;--err:#b42318;--errbg:#fdecea;--warn:#a15c07;--warnbg:#fff4e0;--pri:#2350d8}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+header{display:flex;align-items:center;gap:16px;padding:14px 24px;background:#111827;color:#fff}
+header h1{font-size:20px;margin:0;font-weight:650}header .op{margin-left:auto;display:flex;gap:8px;align-items:center}
+select,input{font-size:18px;padding:10px 12px;border:2px solid #d0d5dd;border-radius:10px}
+header select{font-size:16px;padding:6px 10px}
+main{max-width:980px;margin:24px auto;padding:0 16px;display:grid;gap:16px}
+.card{background:var(--card);border-radius:14px;padding:20px 24px;box-shadow:0 1px 3px rgba(16,24,40,.08)}
+.passo{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:0 0 8px}
+#scan{width:100%;font-size:28px;padding:16px 18px;border-color:var(--pri)}
+#scan:focus{outline:4px solid #c7d4fb}
+.pedido{display:flex;flex-wrap:wrap;gap:8px 24px;font-size:16px}.pedido b{font-size:22px}
+.lista{display:grid;gap:10px;margin-top:14px}
+.item{display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px;padding:14px 16px;border:2px solid #e4e7ec;border-radius:12px}
+.item.ok{border-color:var(--ok);background:var(--okbg)}
+.item .nome{font-size:18px;font-weight:600}.item .sub{font-size:13px;color:var(--mut);margin-top:4px}
+.cont{font-size:30px;font-weight:700;min-width:90px;text-align:right}
+.msg{padding:14px 18px;border-radius:12px;font-size:18px;font-weight:600}
+.msg.ok{background:var(--okbg);color:var(--ok)}.msg.err{background:var(--errbg);color:var(--err)}.msg.warn{background:var(--warnbg);color:var(--warn)}
+button{font-size:18px;padding:12px 20px;border-radius:10px;border:0;background:var(--pri);color:#fff;font-weight:600;cursor:pointer}
+button.sec{background:#e4e7ec;color:var(--txt)}
+.acoes{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+.hist{font-size:14px;color:var(--mut)}.hist li{margin:4px 0}
+.hide{display:none}
+</style></head><body>
+<header><h1>Checkout de Kit · uma bipagem</h1>
+<div class="op">Embalando: <select id="operador"></select></div></header>
+<main>
+<section class="card">
+  <p class="passo" id="passo">Passo 1 · bipe o pedido</p>
+  <input id="scan" autocomplete="off" placeholder="Bipe o pedido (número, nº do marketplace ou chave da NF)">
+</section>
+<div id="aviso"></div>
+<section class="card hide" id="cardPedido">
+  <div class="pedido" id="dadosPedido"></div>
+  <div class="lista" id="lista"></div>
+  <div class="acoes">
+    <button class="sec" onclick="reiniciar()">Cancelar (Esc)</button>
+    <button class="sec hide" id="btnEtq" onclick="reimprimir()">Reimprimir etiqueta</button>
+  </div>
+</section>
+<section class="card"><p class="passo">Hoje</p><ul class="hist" id="hist"></ul></section>
+</main>
+<script>
+const OPS = __OPERADORES__;
+const $ = s => document.querySelector(s);
+let estado = null;   // pedido carregado
+let contagem = {};   // codigo -> bipado
+const ac = new (window.AudioContext||window.webkitAudioContext)();
+function som(ok){try{const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=ok?880:220;o.connect(g);g.connect(ac.destination);g.gain.value=.15;o.start();o.stop(ac.currentTime+(ok?.12:.45));}catch(e){}}
+function aviso(txt,tipo){$('#aviso').innerHTML=txt?`<div class="msg ${tipo}">${txt}</div>`:'';}
+function foco(){setTimeout(()=>$('#scan').focus(),30)}
+// operadores
+(function(){const sel=$('#operador');const salvo=localStorage.getItem('operador')||'';
+ const nomes=OPS.length?OPS:(localStorage.getItem('operadores')||'').split('|').filter(Boolean);
+ sel.innerHTML='<option value="">— escolha —</option>'+nomes.map(n=>`<option ${n===salvo?'selected':''}>${n}</option>`).join('')+'<option value="+">+ adicionar nome</option>';
+ sel.onchange=()=>{if(sel.value==='+'){const n=prompt('Nome de quem embala:');if(n){nomes.push(n);localStorage.setItem('operadores',nomes.join('|'));sel.insertAdjacentHTML('afterbegin',`<option>${n}</option>`);sel.value=n;}else sel.value='';}
+  localStorage.setItem('operador',sel.value);foco();};})();
+async function api(url,corpo){const r=await fetch(url,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json'},body:corpo?JSON.stringify(corpo):undefined});
+ const j=await r.json().catch(()=>({erro:'Resposta inválida do servidor'}));if(!r.ok)throw new Error(j.erro||('Erro '+r.status));return j;}
+function reiniciar(){estado=null;contagem={};$('#cardPedido').classList.add('hide');$('#passo').textContent='Passo 1 · bipe o pedido';
+ $('#scan').placeholder='Bipe o pedido (número, nº do marketplace ou chave da NF)';$('#scan').value='';foco();}
+function desenhar(){const p=estado;
+ $('#dadosPedido').innerHTML=`<div>Pedido <b>${p.numero}</b></div><div>${p.canal} · ${p.formaEnvio}</div><div>${p.situacaoPedido}${p.situacaoSeparacao?' · Separação: '+p.situacaoSeparacao:''}</div>`;
+ $('#lista').innerHTML=p.bipes.map(b=>{const n=contagem[b.codigo||b.sku]||0,ok=n>=b.qtd;
+  return `<div class="item ${ok?'ok':''}"><div><div class="nome">${b.tipo==='kit'?'📦 ':''}${b.descricao}</div>
+  <div class="sub">${b.sku} · EAN ${b.codigo||'sem EAN (bipe o SKU)'}${b.pecas?'<br>Contém: '+b.pecas.join(', '):''}</div></div>
+  <div class="cont">${n}/${b.qtd}</div></div>`}).join('');}
+function completo(){return estado.bipes.every(b=>(contagem[b.codigo||b.sku]||0)>=b.qtd);}
+async function bipar(cod){
+ if(!$('#operador').value){aviso('Escolha primeiro quem está embalando (canto superior direito).','err');som(false);return;}
+ if(!estado){ // passo 1: pedido
+  aviso('Buscando pedido…','warn');
+  try{const p=await api('/kit/api/pedido',{codigo:cod});
+   if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
+   estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
+   $('#passo').textContent='Passo 2 · bipe o EAN do kit';$('#scan').placeholder='Bipe o código de barras do kit';desenhar();
+   if(p.jaEmbalado)aviso('Este pedido já está EMBALADO no Olist. Só reimprima a etiqueta se precisar.','warn');
+   else if(!p.idSeparacao)aviso('Não achei a separação deste pedido no Olist (a NF já saiu?).','err');
+   else aviso('');som(true);
+  }catch(e){aviso(e.message,'err');som(false);}
+  return;}
+ // passo 2: kit / peças
+ const alvo=estado.bipes.find(b=>b.codigo===cod||b.sku.toUpperCase()===cod.toUpperCase());
+ if(!alvo){aviso(`Código ${cod} NÃO pertence a este pedido.`,'err');som(false);return;}
+ const k=alvo.codigo||alvo.sku;if((contagem[k]||0)>=alvo.qtd){aviso(`${alvo.descricao}: já bipado ${alvo.qtd}x. Sobrando?`,'err');som(false);return;}
+ contagem[k]=(contagem[k]||0)+1;som(true);desenhar();aviso('');
+ if(completo())await concluir();}
+async function concluir(){
+ if(estado.jaEmbalado){aviso('Pedido já estava embalado. Use “Reimprimir etiqueta”.','warn');return;}
+ aviso('Conferido ✔ Marcando embalado e buscando etiqueta…','ok');
+ try{const r=await api('/kit/api/concluir',{idPedido:estado.idPedido,operador:$('#operador').value,bipes:contagem});
+  let t=`✔ Pedido ${r.numero} EMBALADO.`;
+  if(r.urls&&r.urls.length){t+=` Etiqueta aberta (agrupamento ${r.agrupamento}).`;r.urls.forEach(u=>window.open(u,'_blank'));}
+  else if(r.avisoEtiqueta)t+=` Etiqueta: ${r.avisoEtiqueta}`;
+  aviso(t,r.urls&&r.urls.length?'ok':'warn');carregarResumo();setTimeout(reiniciar,1500);
+ }catch(e){aviso(e.message,'err');som(false);}}
+async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});(r.urls||[]).forEach(u=>window.open(u,'_blank'));aviso('Etiqueta reaberta.','ok');}catch(e){aviso(e.message,'err');}}
+async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
+ $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
+$('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
+document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(e.target.tagName))foco();});
+carregarResumo();foco();
+</script></body></html>"""
