@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
+import zipfile
 import json
 import os
 import re
@@ -240,7 +242,30 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 if tentativa == 3 or "instantes" not in str(e).lower():
                     raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
                 await asyncio.sleep(5)
-        return {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": urls}
+        res = {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": []}
+        zpl = []
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as cli:
+            for u in urls:
+                try:
+                    corpo = (await cli.get(u)).content
+                except httpx.HTTPError:
+                    res["urls"].append(u)
+                    continue
+                if corpo[:2] == b"PK":  # zip com a etiqueta (Shopee manda ZPL térmico)
+                    with zipfile.ZipFile(io.BytesIO(corpo)) as z:
+                        for nome in z.namelist():
+                            dado = z.read(nome)
+                            if dado[:4] == b"%PDF":
+                                res["urls"].append(u)
+                                break
+                            zpl.append(dado.decode("utf-8", "replace"))
+                elif b"^XA" in corpo[:2000]:
+                    zpl.append(corpo.decode("utf-8", "replace"))
+                else:
+                    res["urls"].append(u)
+        if zpl:
+            res["zpl"] = "\n".join(zpl)
+        return res
 
 
     # ------------------------------------------------------------ modo fila
@@ -318,7 +343,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     resultado["avisoEtiqueta"] = str(e)
             registrar({"operador": operador, "pedido": venda.get("numero"), "idPedido": venda.get("id"),
                        "idSeparacao": sep["id"], "canal": resultado["canal"], "kits": {kit["sku"]: 1},
-                       "pecasAvulsas": 0, "etiqueta": bool(resultado.get("urls")), "modo": "fila"})
+                       "pecasAvulsas": 0, "etiqueta": bool(resultado.get("urls") or resultado.get("zpl")), "modo": "fila"})
             return resultado
         finally:
             em_uso.pop(int(sep["id"]), None)
@@ -434,7 +459,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                        "idSeparacao": sep["id"], "canal": (pedido.get("ecommerce") or {}).get("nome", ""),
                        "kits": {a["kit"]["sku"]: a["qtd"] for a in achados},
                        "pecasAvulsas": sum(s["qtd"] for s in sobras),
-                       "etiqueta": bool(resultado.get("urls"))})
+                       "etiqueta": bool(resultado.get("urls") or resultado.get("zpl"))})
             return JSONResponse(resultado)
         except CheckoutErro as e:
             return JSONResponse({"erro": str(e)}, status_code=400)
@@ -549,6 +574,21 @@ function foco(){setTimeout(()=>$('#scan').focus(),30)}
  sel.innerHTML='<option value="">— escolha —</option>'+nomes.map(n=>`<option ${n===salvo?'selected':''}>${n}</option>`).join('')+'<option value="+">+ adicionar nome</option>';
  sel.onchange=()=>{if(sel.value==='+'){const n=prompt('Nome de quem embala:');if(n){nomes.push(n);localStorage.setItem('operadores',nomes.join('|'));sel.insertAdjacentHTML('afterbegin',`<option>${n}</option>`);sel.value=n;}else sel.value='';}
   localStorage.setItem('operador',sel.value);foco();};})();
+
+async function zebra(zpl){
+ for(const base of ['https://127.0.0.1:9101','http://127.0.0.1:9100','https://localhost:9101','http://localhost:9100']){
+  try{const d=await (await fetch(base+'/default?type=printer')).json();
+   if(!d||!d.uid)continue;
+   const r=await fetch(base+'/write',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({device:d,data:zpl})});
+   if(r.ok)return true;}catch(e){}}
+ return false;}
+async function imprimir(r){
+ (r.urls||[]).forEach(u=>window.open(u,'_blank'));
+ if(r.zpl){if(await zebra(r.zpl))return 'Etiqueta enviada para a Zebra.';
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.zpl],{type:'text/plain'}));a.download='etiqueta.zpl';a.click();
+  return 'Não consegui falar com a Zebra (Zebra Browser Print aberto?). Baixei a etiqueta .zpl.';}
+ return (r.urls&&r.urls.length)?'Etiqueta aberta.':'';}
+function temEtq(r){return (r.urls&&r.urls.length)||r.zpl;}
 async function api(url,corpo){const r=await fetch(url,{method:corpo?'POST':'GET',headers:{'Content-Type':'application/json'},body:corpo?JSON.stringify(corpo):undefined});
  const j=await r.json().catch(()=>({erro:'Resposta inválida do servidor'}));if(!r.ok)throw new Error(j.erro||('Erro '+r.status));return j;}
 function reiniciar(){estado=null;contagem={};$('#cardPedido').classList.add('hide');$('#passo').textContent='Passo 1 · bipe o pedido (ou só o kit)';
@@ -565,7 +605,7 @@ async function bipar(cod){
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
   try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value});
-   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(p.urls&&p.urls.length){t+=' Etiqueta aberta: cole no kit que você bipou.';p.urls.forEach(u=>window.open(u,'_blank'));}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,p.urls&&p.urls.length?'ok':'warn');som(true);carregarResumo();return;}
+   if(p.fila){let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(temEtq(p)){t+=' '+(await imprimir(p))+' Cole no kit que você bipou.';}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,temEtq(p)?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
    $('#passo').textContent='Passo 2 · bipe o EAN do kit';$('#scan').placeholder='Bipe o código de barras do kit';desenhar();
@@ -585,11 +625,11 @@ async function concluir(){
  aviso('Conferido ✔ Marcando embalado e buscando etiqueta…','ok');
  try{const r=await api('/kit/api/concluir',{idPedido:estado.idPedido,operador:$('#operador').value,bipes:contagem});
   let t=`✔ Pedido ${r.numero} EMBALADO.`;
-  if(r.urls&&r.urls.length){t+=` Etiqueta aberta (agrupamento ${r.agrupamento}).`;r.urls.forEach(u=>window.open(u,'_blank'));}
+  if(temEtq(r)){t+=' '+(await imprimir(r))+` (agrupamento ${r.agrupamento}).`;}
   else if(r.avisoEtiqueta)t+=` Etiqueta: ${r.avisoEtiqueta}`;
-  aviso(t,r.urls&&r.urls.length?'ok':'warn');carregarResumo();if(r.urls&&r.urls.length)setTimeout(reiniciar,1500);else{estado.jaEmbalado=true;$('#btnEtq').classList.remove('hide');}
+  aviso(t,temEtq(r)?'ok':'warn');carregarResumo();if(temEtq(r))setTimeout(reiniciar,1500);else{estado.jaEmbalado=true;$('#btnEtq').classList.remove('hide');}
  }catch(e){aviso(e.message,'err');som(false);}}
-async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});(r.urls||[]).forEach(u=>window.open(u,'_blank'));aviso('Etiqueta aberta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
+async function reimprimir(){try{const r=await api('/kit/api/etiqueta',{idPedido:estado.idPedido});aviso(await imprimir(r)||'Sem etiqueta.','ok');setTimeout(reiniciar,1500);}catch(e){aviso(e.message,'err');}}
 async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
  $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
