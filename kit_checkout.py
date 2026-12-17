@@ -59,6 +59,16 @@ CANAIS_FORA = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_FORA",
 def canal_fora(nome: str) -> bool:
     n = (nome or "").upper().replace(" ", "")
     return any(c.replace(" ", "") in n for c in CANAIS_FORA)
+# Marketplaces que a tela deixa escolher no modo fila (nome na tela -> trecho do nome do canal no Olist).
+GRUPOS_CANAL = [("Mercado Livre", "MERCADO"), ("Shopee", "SHOPEE"), ("Shein", "SHEIN"),
+                ("Magalu", "MAGA"), ("Amazon", "AMAZON"), ("Loja Integrada", "LOJAINTEGRADA")]
+
+
+def grupo_canal(nome: str) -> str:
+    n = (nome or "").upper().replace(" ", "")
+    return next((g for g, trecho in GRUPOS_CANAL if trecho in n), "Outros")
+
+
 # Quantos dias para trás o modo fila procura pedidos pendentes.
 FILA_DIAS = int(os.environ.get("CHECKOUT_FILA_DIAS", "3"))
 COOKIE = "kit_checkout"
@@ -355,13 +365,16 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             qtd[pid] = qtd.get(pid, 0) + float(it["quantidade"])
         return qtd == {pid: c["qtd"] for pid, c in kit["componentes"].items()}
 
-    async def proxima_da_fila(kit: dict) -> dict | None:
+    async def proxima_da_fila(kit: dict, canais: list | None = None) -> dict | None:
         """Separação pendente mais antiga cujo pedido é exatamente 1 deste kit."""
         agora = time.time()
         for sid in [k for k, t in em_uso.items() if agora - t > 180]:
             em_uso.pop(sid, None)
         candidatas = await listar_pendentes()
         candidatas = [c for c in candidatas if int(c["id"]) not in em_uso]
+        if canais:
+            candidatas = [c for c in candidatas
+                          if grupo_canal(((c.get("ecommerce") or {}).get("nome") or "")) in canais]
         for sep in candidatas:
             sid = int(sep["id"])
             if sid in em_uso:
@@ -422,10 +435,11 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         if aquecedor["task"] is None or aquecedor["task"].done():
             aquecedor["task"] = asyncio.create_task(aquecer())
 
-    async def bipe_fila(kit: dict, operador: str, impressora=None) -> dict:
-        sep = await proxima_da_fila(kit)
+    async def bipe_fila(kit: dict, operador: str, impressora=None, canais: list | None = None) -> dict:
+        sep = await proxima_da_fila(kit, canais)
         if not sep:
-            raise CheckoutErro(f"Nenhum pedido pendente com só 1 {kit['sku']}. "
+            onde = f" em {', '.join(canais)}" if canais else ""
+            raise CheckoutErro(f"Nenhum pedido pendente{onde} com só 1 {kit['sku']}. "
                                "Se o pedido tem outras peças, bipe o pedido primeiro.")
         try:
             venda = sep.get("venda") or {}
@@ -483,7 +497,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 operador = str(corpo.get("operador", "")).strip()
                 if not operador:
                     raise CheckoutErro("Escolha o nome de quem está embalando.")
-                return JSONResponse(await bipe_fila(kit_bipado, operador, corpo.get("impressora")))
+                canais = [str(c) for c in (corpo.get("canais") or []) if c]
+                return JSONResponse(await bipe_fila(kit_bipado, operador, corpo.get("impressora"), canais or None))
             achado = await achar_pedido(codigo)
             pedido = await tiny("GET", f"/pedidos/{achado['id']}")
             situacao = int(pedido.get("situacao", -1))
@@ -657,6 +672,12 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 f"^FO0,1150^A0N,26,26^FB812,1,0,C^FDKit pronto PLIAR · {hoje().strftime('%d/%m/%Y')}^FS"
                 f"^PQ{qtd}^XZ")
 
+    async def api_canais(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        return JSONResponse({"canais": [g for g, _ in GRUPOS_CANAL] + ["Outros"],
+                             "fora": CANAIS_FORA})
+
     async def api_kits(request: Request):
         if not autorizado(request):
             return sem_acesso()
@@ -698,6 +719,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
     return [
         Route("/kit", pagina),
         Route("/kit/api/kits", api_kits),
+        Route("/kit/api/canais", api_canais),
         Route("/kit/api/etiqueta-kit", api_etiqueta_kit, methods=["POST"]),
         Route("/kit/api/pedido", api_pedido, methods=["POST"]),
         Route("/kit/api/concluir", api_concluir, methods=["POST"]),
@@ -745,6 +767,7 @@ button.sec{background:#e4e7ec;color:var(--txt)}
 <section class="card">
   <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 kit? Bipe direto a etiqueta do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
   <input id="scan" autocomplete="off" placeholder="Bipe o pedido ou o código do kit">
+  <div class="hist" id="canaisBox" style="margin-top:10px">Puxar pedidos de: <span id="canais">carregando…</span></div>
   <div class="acoes"><button class="sec" onclick="reimprimirCodigo()">🖨 Reimprimir etiqueta</button><span class="hist" id="ultimo"></span></div>
 </section>
 <div id="aviso"></div>
@@ -812,7 +835,8 @@ async function bipar(cod){
  if(!$('#operador').value){aviso('Escolha primeiro quem está embalando (canto superior direito).','err');som(false);return;}
  if(!estado){ // passo 1: pedido
   aviso('Buscando pedido…','warn');
-  try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value,impressora:$('#impressora').value});
+  if(document.querySelector('#canais input')&&!canaisEscolhidos().length){aviso('Marque pelo menos um marketplace em "Puxar pedidos de".','err');som(false);return;}
+  try{const p=await api('/kit/api/pedido',{codigo:cod,operador:$('#operador').value,impressora:$('#impressora').value,canais:canaisEscolhidos()});
    if(p.fila){marcarUltimo(p.idPedido,p.numero);let t=`✔ ${p.kit} → pedido ${p.numero} (${p.canal}, ${p.cliente}) EMBALADO.`;if(temEtq(p)){t+=' '+(await imprimir(p))+' Cole no kit que você bipou.';}else if(p.avisoEtiqueta){t+=' Etiqueta: '+p.avisoEtiqueta;estado={idPedido:p.idPedido,jaEmbalado:true,bipes:[]};$('#cardPedido').classList.remove('hide');$('#dadosPedido').innerHTML='Pedido <b>'+p.numero+'</b> embalado, etiqueta pendente';$('#lista').innerHTML='';$('#btnEtq').classList.remove('hide');}aviso(t,temEtq(p)?'ok':'warn');som(true);carregarResumo();return;}
    if(p.semKit){aviso(`Pedido ${p.numero} não tem kit cadastrado aqui. Use o checkout normal do Olist.`,'warn');som(false);return;}
    estado=p;contagem={};$('#cardPedido').classList.remove('hide');$('#btnEtq').classList.toggle('hide',!p.jaEmbalado);
@@ -862,5 +886,9 @@ async function carregarKits(){try{const r=await api('/kit/api/kits');$('#kitEtq'
 async function imprimirKitPronto(){if(semImpressora())return;const id=$('#kitEtq').value,q=parseInt($('#qtdEtq').value||'1');
  if(!id){aviso('Escolha o kit para imprimir as etiquetas.','warn');return;}
  try{const r=await api('/kit/api/etiqueta-kit',{id,qtd:q,impressora:$('#impressora').value});aviso(`🖨 ${r.qtd} etiqueta(s) de ${r.sku} enviadas para a impressora.`,'ok');som(true);}catch(e){aviso(e.message,'err');som(false);}}
-carregarKits();carregarResumo();foco();
+function canaisEscolhidos(){return [...document.querySelectorAll('#canais input:checked')].map(i=>i.value);}
+async function carregarCanais(){try{const r=await api('/kit/api/canais');const salvo=JSON.parse(localStorage.getItem('canais')||'null');
+ $('#canais').innerHTML=r.canais.map(c=>`<label style="margin-right:14px;font-size:16px;white-space:nowrap"><input type="checkbox" value="${c}" ${!salvo||salvo.includes(c)?'checked':''}> ${c}</label>`).join('')+(r.fora&&r.fora.length?` <span>(fora do app: ${r.fora.join(', ')})</span>`:'');
+ $('#canais').onchange=()=>{localStorage.setItem('canais',JSON.stringify(canaisEscolhidos()));foco();};}catch(e){$('#canais').textContent='erro ao carregar';}}
+carregarCanais();carregarKits();carregarResumo();foco();
 </script></body></html>"""
