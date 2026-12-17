@@ -630,8 +630,75 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 o["kits"] += sum(ev.get("kits", {}).values())
         return JSONResponse({"dia": dia, "operadores": por_operador})
 
+    # ------------------------------------------------- etiqueta de kit pronto (10x15)
+    NOMES_KIT = {"KIT-052-BR": "KIT 7 BRANCO", "KIT-052-PT": "KIT 7 PRETO",
+                 "KIT-057-PT": "KIT TAÇAS PRETO", "KIT-065-2": "KIT TAÇAS BRANCO"}
+
+    def zpl_txt(t: str) -> str:
+        return str(t).replace("^", " ").replace("~", " ")
+
+    def zpl_kit(kit: dict, qtd: int) -> str:
+        nome = NOMES_KIT.get(kit["sku"], kit["sku"])
+        gtin = kit["gtin"]
+        if re.fullmatch(r"\d{13}", gtin or ""):
+            barra = f"^FO216,330^BY4^BEN,230,Y,N^FD{gtin[:12]}^FS"
+        else:
+            largura = (len(kit["sku"]) * 11 + 35) * 3
+            barra = f"^FO{max(20, (812 - largura) // 2)},330^BY3^BCN,230,Y,N,N^FD{zpl_txt(kit['sku'])}^FS"
+        pecas = "\\&".join(f"{int(c['qtd'])}x {zpl_txt(c['descricao'])}" for c in kit["componentes"].values())
+        return ("^XA^CI28^PW812^LL1218^LH0,0"
+                f"^FO0,50^A0N,80,80^FB812,1,0,C^FD{zpl_txt(nome)}^FS"
+                f"^FO0,150^A0N,45,45^FB812,1,0,C^FD{zpl_txt(kit['sku'])}^FS"
+                "^FO40,230^GB732,4,4^FS"
+                f"{barra}"
+                "^FO40,660^GB732,4,4^FS"
+                f"^FO50,690^A0N,32,32^FDContém ({int(sum(c['qtd'] for c in kit['componentes'].values()))} peças):^FS"
+                f"^FO50,740^A0N,30,30^FB712,12,6,L^FD{pecas}^FS"
+                f"^FO0,1150^A0N,26,26^FB812,1,0,C^FDKit pronto PLIAR · {hoje().strftime('%d/%m/%Y')}^FS"
+                f"^PQ{qtd}^XZ")
+
+    async def api_kits(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        try:
+            lista = [{"id": k["id"], "sku": k["sku"], "nome": NOMES_KIT.get(k["sku"], k["sku"]),
+                      "descricao": k["descricao"], "codigo": k["gtin"] or k["sku"]} for k in await kits()]
+            return JSONResponse({"kits": lista})
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": str(e)}, status_code=500)
+
+    async def api_etiqueta_kit(request: Request):
+        if not autorizado(request):
+            return sem_acesso()
+        try:
+            corpo = await request.json()
+            kit = next((k for k in await kits() if int(k["id"]) == int(corpo.get("id") or 0)), None)
+            if not kit:
+                raise CheckoutErro("Escolha o kit.")
+            qtd = int(corpo.get("qtd") or 1)
+            if not 1 <= qtd <= 200:
+                raise CheckoutErro("Quantidade entre 1 e 200.")
+            if not PRINTNODE_API_KEY:
+                raise CheckoutErro("PrintNode não configurado no servidor.")
+            if not corpo.get("impressora"):
+                raise CheckoutErro("Escolha a impressora no canto superior direito.")
+            zpl = zpl_kit(kit, qtd)
+            async with httpx.AsyncClient(timeout=20, auth=(PRINTNODE_API_KEY, "")) as cli:
+                r = await cli.post(f"{PRINTNODE_URL}/printjobs", json={
+                    "printerId": int(corpo["impressora"]), "title": f"Etiqueta kit pronto {kit['sku']} x{qtd}",
+                    "source": "Checkout de Kit PLIAR", "contentType": "raw_base64",
+                    "content": base64.b64encode(zpl.encode("utf-8")).decode()})
+                r.raise_for_status()
+            return JSONResponse({"ok": True, "sku": kit["sku"], "qtd": qtd})
+        except CheckoutErro as e:
+            return JSONResponse({"erro": str(e)}, status_code=400)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
+
     return [
         Route("/kit", pagina),
+        Route("/kit/api/kits", api_kits),
+        Route("/kit/api/etiqueta-kit", api_etiqueta_kit, methods=["POST"]),
         Route("/kit/api/pedido", api_pedido, methods=["POST"]),
         Route("/kit/api/concluir", api_concluir, methods=["POST"]),
         Route("/kit/api/etiqueta", api_etiqueta, methods=["POST"]),
@@ -688,6 +755,12 @@ button.sec{background:#e4e7ec;color:var(--txt)}
     <button class="sec" onclick="reiniciar()">Cancelar (Esc)</button>
     <button class="sec hide" id="btnEtq" onclick="reimprimir()">Reimprimir etiqueta</button>
   </div>
+</section>
+<section class="card"><p class="passo">Etiquetas de kit pronto · 10x15</p>
+  <p class="hist" style="margin:0 0 10px">Para colar nos kits já montados. Sai na impressora escolhida lá em cima.</p>
+  <div class="acoes" style="margin-top:0;align-items:center"><select id="kitEtq" style="font-size:18px;padding:10px"></select>
+  <label style="font-size:18px">Qtd <input id="qtdEtq" type="number" min="1" max="200" value="1" style="width:90px;font-size:18px;padding:8px"></label>
+  <button onclick="imprimirKitPronto()">🖨 Imprimir etiquetas</button></div>
 </section>
 <section class="card"><p class="passo">Hoje</p><ul class="hist" id="hist"></ul></section>
 </main>
@@ -777,7 +850,7 @@ async function reimprimirCodigo(){if(semImpressora())return;const v=$('#scan').v
 async function carregarResumo(){try{const r=await api('/kit/api/resumo');const ops=Object.entries(r.operadores);
  $('#hist').innerHTML=ops.length?ops.map(([n,o])=>`<li><b>${n}</b>: ${o.pedidos} pedidos, ${o.kits} kits</li>`).join(''):'<li>Nenhum kit embalado aqui ainda hoje.</li>';}catch(e){}}
 $('#scan').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#scan').value.trim();$('#scan').value='';if(v)bipar(v);}if(e.key==='Escape')reiniciar();});
-document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(e.target.tagName))foco();});
+document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION','INPUT','LABEL'].includes(e.target.tagName))foco();});
 (async()=>{const sel=$('#impressora');try{const r=await api('/kit/api/impressoras');
  pnAtivo=!!r.ativo;if(!r.ativo){sel.innerHTML='<option value="">PrintNode não configurado</option>';return;}
  const salvo=localStorage.getItem('impressora')||'';
@@ -785,5 +858,9 @@ document.addEventListener('click',e=>{if(!['SELECT','BUTTON','OPTION'].includes(
  sel.innerHTML='<option value="">— escolha —</option>'+r.impressoras.map(p=>`<option value="${p.id}" ${String(p.id)===salvo?'selected':''}>${p.nome} (${p.computador})${p.estado==='online'?'':' · '+p.estado}</option>`).join('');
  }catch(e){sel.innerHTML='<option value="">erro ao listar</option>';}
  sel.onchange=()=>{localStorage.setItem('impressora',sel.value);foco();};})();
-carregarResumo();foco();
+async function carregarKits(){try{const r=await api('/kit/api/kits');$('#kitEtq').innerHTML='<option value="">— escolha o kit —</option>'+r.kits.map(k=>`<option value="${k.id}">${k.nome} (${k.sku})</option>`).join('');}catch(e){$('#kitEtq').innerHTML='<option value="">erro ao carregar kits</option>';}}
+async function imprimirKitPronto(){if(semImpressora())return;const id=$('#kitEtq').value,q=parseInt($('#qtdEtq').value||'1');
+ if(!id){aviso('Escolha o kit para imprimir as etiquetas.','warn');return;}
+ try{const r=await api('/kit/api/etiqueta-kit',{id,qtd:q,impressora:$('#impressora').value});aviso(`🖨 ${r.qtd} etiqueta(s) de ${r.sku} enviadas para a impressora.`,'ok');som(true);}catch(e){aviso(e.message,'err');som(false);}}
+carregarKits();carregarResumo();foco();
 </script></body></html>"""
