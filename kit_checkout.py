@@ -40,10 +40,10 @@ from starlette.routing import Route
 
 CHECKOUT_KEY = os.environ.get("CHECKOUT_KEY", "")
 # IDs dos produtos tipo K (kits) liberados para checkout de uma bipagem.
-# Padrão: Kit 7 Branco (KIT-052-BR) e Kit 7 Preto (KIT-052-PT).
+# Padrão: Kit 7 Branco/Preto (KIT-052-BR/PT), KIT-057-PT e KIT-065-2. Kit sem EAN é bipado pelo SKU (Code128).
 KIT_IDS = [
     int(x)
-    for x in os.environ.get("CHECKOUT_KITS", "846770363,846771056").replace(" ", "").split(",")
+    for x in os.environ.get("CHECKOUT_KITS", "846770363,846771056,852060200,858431768").replace(" ", "").split(",")
     if x
 ]
 OPERADORES = [x.strip() for x in os.environ.get("CHECKOUT_OPERADORES", "").split(",") if x.strip()]
@@ -476,7 +476,9 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         try:
             corpo = await request.json()
             codigo = re.sub(r"\s", "", str(corpo.get("codigo", "")))
-            kit_bipado = next((k for k in await kits() if k["gtin"] and k["gtin"] == codigo), None)
+            kit_bipado = next((k for k in await kits()
+                               if (k["gtin"] and k["gtin"] == codigo) or (k["sku"] and k["sku"].upper() == codigo.upper())),
+                              None)
             if kit_bipado:
                 operador = str(corpo.get("operador", "")).strip()
                 if not operador:
@@ -674,7 +676,7 @@ button.sec{background:#e4e7ec;color:var(--txt)}
 <div class="op">Embalando: <select id="operador"></select> Impressora: <select id="impressora"><option value="">— carregando —</option></select></div></header>
 <main>
 <section class="card">
-  <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 Kit 7? Bipe direto o código do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
+  <p class="passo" id="passo">Passo 1 · bipe o pedido</p><p class="hist" style="margin:0 0 8px">Pedido com só 1 kit? Bipe direto a etiqueta do kit: o app pega o próximo pedido da fila e imprime a etiqueta.</p>
   <input id="scan" autocomplete="off" placeholder="Bipe o pedido ou o código do kit">
   <div class="acoes"><button class="sec" onclick="reimprimirCodigo()">🖨 Reimprimir etiqueta</button><span class="hist" id="ultimo"></span></div>
 </section>
