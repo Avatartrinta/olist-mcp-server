@@ -256,31 +256,41 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             return None
 
         alvo = exp = None
-        for a in agrupamentos:  # a NF já pode estar num agrupamento
+        det = {}
+        for a in agrupamentos:  # o pedido já pode estar num agrupamento
             det = await tiny("GET", f"/expedicao/{a['id']}")
             exp = exp_da_nf(det)
             if exp:
                 alvo = a
                 break
         if not exp:
-            if agrupamentos:
-                alvo = agrupamentos[0]
-                await tiny("POST", f"/expedicao/{alvo['id']}/origens", json={"idsNotasFiscais": [id_nf]})
-            else:
-                criado = await tiny("POST", "/expedicao", json={"idsNotasFiscais": [id_nf]})
-                alvo = {"id": criado["id"], "identificacao": ""}
+            # Agrupamento só deste pedido: a Shopee só entrega a etiqueta com o
+            # agrupamento concluído, e assim não mexemos nos agrupamentos da equipe.
+            criado = await tiny("POST", "/expedicao", json={"idsNotasFiscais": [id_nf]})
+            alvo = {"id": criado["id"], "identificacao": ""}
             det = await tiny("GET", f"/expedicao/{alvo['id']}")
             exp = exp_da_nf(det)
-            alvo["identificacao"] = det.get("identificacao", alvo.get("identificacao", ""))
             if not exp:
                 raise CheckoutErro("A nota entrou no agrupamento mas não achei a expedição dela.")
+        alvo["identificacao"] = det.get("identificacao", alvo.get("identificacao", ""))
+        so_este = len(det.get("expedicoes") or []) == 1
+        concluido = False
         urls = []
-        for tentativa in range(4):  # Shopee demora alguns segundos para gerar o rastreio
+        for tentativa in range(5):  # Shopee demora alguns segundos para gerar o rastreio
             try:
                 urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
                 break
             except CheckoutErro as e:
-                if tentativa == 3 or "instantes" not in str(e).lower():
+                msg = str(e).lower()
+                if "conclu" in msg and not concluido:
+                    if not so_este:
+                        raise CheckoutErro(
+                            f"Agrupamento {alvo['identificacao']} ainda não foi concluído no Olist e tem outros "
+                            "pedidos. Conclua em Expedição e depois use Reimprimir.") from e
+                    await tiny("POST", f"/expedicao/{alvo['id']}/concluir")
+                    concluido = True
+                    continue
+                if tentativa == 4 or "instantes" not in msg:
                     raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
                 await asyncio.sleep(5)
         res = {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": []}
