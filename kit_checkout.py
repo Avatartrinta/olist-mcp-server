@@ -319,6 +319,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         lembrar_exp(id_venda, alvo, exp)
         so_este = len(det.get("expedicoes") or []) == 1
         concluido = False
+        res_aviso = ""
         urls = []
         for tentativa in range(8):  # Shopee demora alguns segundos para gerar o rastreio
             try:
@@ -327,17 +328,29 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             except CheckoutErro as e:
                 msg = str(e).lower()
                 if "conclu" in msg and not concluido:
-                    if not so_este:
+                    # A API só dá a etiqueta com o agrupamento concluído. Se o pedido já está num
+                    # agrupamento da equipe, conclui esse agrupamento (pedido do Nicolas, 18/12).
+                    try:
+                        await tiny("POST", f"/expedicao/{alvo['id']}/concluir")
+                    except CheckoutErro as e2:
+                        outros = "" if so_este else (
+                            " Ele tem outros pedidos: veja se algum foi cancelado no marketplace, tire esse "
+                            "da expedição no Olist, conclua e use Reimprimir.")
                         raise CheckoutErro(
-                            f"Agrupamento {alvo['identificacao']} ainda não foi concluído no Olist e tem outros "
-                            "pedidos. Conclua em Expedição e depois use Reimprimir.") from e
-                    await tiny("POST", f"/expedicao/{alvo['id']}/concluir")
+                            f"Não consegui concluir o agrupamento {alvo['identificacao']}: {e2}.{outros} "
+                            "(pedido já está embalado)") from e2
+                    if not so_este:
+                        print(f"checkout kit: concluído agrupamento da equipe {alvo['identificacao']} "
+                              f"({len(det.get('expedicoes') or [])} objetos) para venda {id_venda}", flush=True)
+                        res_aviso = f"Agrupamento {alvo['identificacao']} da equipe foi concluído para liberar a etiqueta."
                     concluido = True
                     continue
                 if tentativa == 7 or "instantes" not in msg:
                     raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
                 await asyncio.sleep(3)
         res = {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": []}
+        if res_aviso:
+            res["avisoAgrupamento"] = res_aviso
         zpl = []
         async with httpx.AsyncClient(timeout=30, follow_redirects=True) as cli:
             for u in urls:
@@ -884,8 +897,9 @@ async function zebra(zpl){
    if(r.ok)return true;}catch(e){}}
  return false;}
 async function imprimir(r){
- if(r.impresso)return 'Etiqueta enviada para a impressora.';
- const pre=r.avisoImpressao?r.avisoImpressao+'. ':'';
+ const ag=r.avisoAgrupamento?r.avisoAgrupamento+' ':'';
+ if(r.impresso)return ag+'Etiqueta enviada para a impressora.';
+ const pre=ag+(r.avisoImpressao?r.avisoImpressao+'. ':'');
  (r.urls||[]).forEach(u=>window.open(u,'_blank'));
  if(r.zpl){if(await zebra(r.zpl))return pre+'Etiqueta enviada para a Zebra.';
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.zpl],{type:'text/plain'}));a.download='etiqueta.zpl';a.click();
