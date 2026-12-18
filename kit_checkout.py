@@ -106,6 +106,25 @@ class CheckoutErro(Exception):
 
 def build_routes(tiny_request, data_dir: Path) -> list[Route]:
     log_path = data_dir / "checkout_kit_log.jsonl"
+    mapa_path = data_dir / "checkout_kit_agrupamentos.json"
+    try:
+        mapa_exp: dict = json.loads(mapa_path.read_text(encoding="utf-8")) if mapa_path.exists() else {}
+    except ValueError:
+        mapa_exp = {}
+
+    def lembrar_exp(id_venda: int, ag: dict, exp: dict):
+        """Guarda onde ficou a etiqueta de cada venda, para não varrer os agrupamentos de novo."""
+        if not id_venda:
+            return
+        mapa_exp[str(id_venda)] = {"ag": int(ag["id"]), "ident": ag.get("identificacao", ""), "exp": int(exp["id"]),
+                                   "dia": hoje().isoformat()}
+        limite = (hoje() - datetime.timedelta(days=10)).isoformat()
+        for k in [k for k, v in mapa_exp.items() if v.get("dia", "") < limite]:
+            mapa_exp.pop(k, None)
+        try:
+            mapa_path.write_text(json.dumps(mapa_exp), encoding="utf-8")
+        except OSError:
+            pass
     cache: dict = {"kits": None, "kits_em": 0.0, "gtin": {}}
 
     # ------------------------------------------------------------------ util
@@ -245,15 +264,23 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(evento, ensure_ascii=False) + "\n")
 
-    async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None) -> dict:
+    async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None, busca_completa: bool = False) -> dict:
         """Garante a NF num agrupamento do dia e devolve as URLs da etiqueta."""
+        t0 = time.time()
         forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
-        dia = hoje().isoformat()
-        r = await tiny("GET", "/expedicao", params={"dataInicial": dia, "dataFinal": dia, "limit": 100})
-        agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
-        agrupamentos.sort(key=lambda a: int(a["id"]), reverse=True)
-
         id_venda = int(pedido.get("id") or 0)
+        conhecido = mapa_exp.get(str(id_venda))
+        if conhecido:
+            agrupamentos = [{"id": conhecido["ag"], "identificacao": conhecido.get("ident", "")}]
+        else:
+            dia = hoje().isoformat()
+            r = await tiny("GET", "/expedicao", params={"dataInicial": dia, "dataFinal": dia, "limit": 100})
+            agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
+            # Agrupamentos já concluídos (0 objetos em aberto) são, quase sempre, os que o próprio app
+            # criou para um pedido só: pular evita uma chamada à Olist por pedido já embalado no dia.
+            if not busca_completa:
+                agrupamentos = [a for a in agrupamentos if int(a.get("quantidadeObjetos") or 0) > 0]
+            agrupamentos.sort(key=lambda a: int(a["id"]), reverse=True)
 
         def exp_da_nf(det):
             # Shopee/ML guardam a expedição pela VENDA (tipoObjeto "venda", notaFiscal null),
@@ -276,17 +303,24 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         if not exp:
             # Agrupamento só deste pedido: a Shopee só entrega a etiqueta com o
             # agrupamento concluído, e assim não mexemos nos agrupamentos da equipe.
-            criado = await tiny("POST", "/expedicao", json={"idsNotasFiscais": [id_nf]})
+            try:
+                criado = await tiny("POST", "/expedicao", json={"idsNotasFiscais": [id_nf]})
+            except CheckoutErro:
+                if busca_completa:
+                    raise
+                # já está num agrupamento concluído (ex.: da equipe): procura em todos
+                return await etiqueta(pedido, id_nf, impressora, busca_completa=True)
             alvo = {"id": criado["id"], "identificacao": ""}
             det = await tiny("GET", f"/expedicao/{alvo['id']}")
             exp = exp_da_nf(det)
             if not exp:
                 raise CheckoutErro("A nota entrou no agrupamento mas não achei a expedição dela.")
         alvo["identificacao"] = det.get("identificacao", alvo.get("identificacao", ""))
+        lembrar_exp(id_venda, alvo, exp)
         so_este = len(det.get("expedicoes") or []) == 1
         concluido = False
         urls = []
-        for tentativa in range(5):  # Shopee demora alguns segundos para gerar o rastreio
+        for tentativa in range(8):  # Shopee demora alguns segundos para gerar o rastreio
             try:
                 urls = (await tiny("GET", f"/expedicao/{alvo['id']}/expedicao/{exp['id']}/etiquetas")).get("urls") or []
                 break
@@ -300,9 +334,9 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     await tiny("POST", f"/expedicao/{alvo['id']}/concluir")
                     concluido = True
                     continue
-                if tentativa == 4 or "instantes" not in msg:
+                if tentativa == 7 or "instantes" not in msg:
                     raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
-                await asyncio.sleep(5)
+                await asyncio.sleep(3)
         res = {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": []}
         zpl = []
         async with httpx.AsyncClient(timeout=30, follow_redirects=True) as cli:
@@ -332,6 +366,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 res["impresso"] = True
             except Exception as e:  # noqa: BLE001
                 res["avisoImpressao"] = f"PrintNode falhou: {e}"
+        print(f"checkout kit: etiqueta venda {id_venda} em {time.time() - t0:.1f}s "
+              f"(agrupamentos olhados: {len(agrupamentos)}, conhecido: {bool(conhecido)})", flush=True)
         return res
 
     async def printnode(impressora: int, res: dict, pedido: dict):
@@ -388,7 +424,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
     lista_cache = {"em": 0.0, "itens": []}
 
     async def listar_pendentes(forcar: bool = False) -> list[dict]:
-        if not forcar and time.time() - lista_cache["em"] < 45:
+        if not forcar and time.time() - lista_cache["em"] < 150:
             return lista_cache["itens"]
         ini = (hoje() - datetime.timedelta(days=FILA_DIAS)).isoformat()
         candidatas = []
@@ -604,7 +640,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             id_nf = ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
             if not id_nf:
                 raise CheckoutErro("Pedido sem nota fiscal.")
-            return JSONResponse(await etiqueta(pedido, int(id_nf), corpo.get("impressora")))
+            return JSONResponse(await etiqueta(pedido, int(id_nf), corpo.get("impressora"), busca_completa=True))
         except CheckoutErro as e:
             return JSONResponse({"erro": str(e)}, status_code=400)
         except Exception as e:  # noqa: BLE001
