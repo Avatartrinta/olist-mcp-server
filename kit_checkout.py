@@ -708,6 +708,37 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 f"^FO0,1150^A0N,26,26^FB812,1,0,C^FDKit pronto PLIAR · {hoje().strftime('%d/%m/%Y')}^FS"
                 f"^PQ{qtd}^XZ")
 
+    async def api_fila(request: Request):
+        """Quantos pedidos pendentes há de cada kit (usa só o que já está em cache, sem chamar a Olist a mais)."""
+        if not autorizado(request):
+            return sem_acesso()
+        try:
+            canais = [c for c in (request.query_params.get("canais") or "").split(",") if c]
+            lista_kits = await kits()
+            pend = lista_cache["itens"] or await listar_pendentes()
+            if canais:
+                pend = [c for c in pend if grupo_canal(((c.get("ecommerce") or {}).get("nome") or "")) in canais]
+            conta = {k["id"]: {"so": 0, "misto": 0} for k in lista_kits}
+            sem_detalhe = 0
+            for sep in pend:
+                det = det_cache.get(int(sep["id"]))
+                if det is None:
+                    sem_detalhe += 1
+                    continue
+                itens = det.get("itens") or []
+                achados, sobras = montar_kits(itens, lista_kits)
+                for a in achados:
+                    if not sobras and len(achados) == 1 and a["qtd"] == 1:
+                        conta[a["kit"]["id"]]["so"] += 1
+                    else:
+                        conta[a["kit"]["id"]]["misto"] += 1
+            return JSONResponse({
+                "kits": [{"sku": k["sku"], "nome": NOMES_KIT.get(k["sku"], k["sku"]), **conta[k["id"]]} for k in lista_kits],
+                "pendentes": len(pend), "carregando": sem_detalhe,
+                "atualizado": int(time.time() - lista_cache["em"]) if lista_cache["em"] else None})
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"erro": str(e)}, status_code=500)
+
     async def api_canais(request: Request):
         if not autorizado(request):
             return sem_acesso()
@@ -756,6 +787,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         Route("/kit", pagina),
         Route("/kit/api/kits", api_kits),
         Route("/kit/api/canais", api_canais),
+        Route("/kit/api/fila", api_fila),
         Route("/kit/api/etiqueta-kit", api_etiqueta_kit, methods=["POST"]),
         Route("/kit/api/pedido", api_pedido, methods=["POST"]),
         Route("/kit/api/concluir", api_concluir, methods=["POST"]),
@@ -814,6 +846,10 @@ button.sec{background:#e4e7ec;color:var(--txt)}
     <button class="sec" onclick="reiniciar()">Cancelar (Esc)</button>
     <button class="sec hide" id="btnEtq" onclick="reimprimir()">Reimprimir etiqueta</button>
   </div>
+</section>
+<section class="card"><p class="passo">Pedidos pendentes por kit</p>
+  <table style="width:100%;border-collapse:collapse;font-size:17px" id="tabFila"><tr><td class="hist">carregando…</td></tr></table>
+  <p class="hist" id="filaInfo" style="margin:8px 0 0"></p>
 </section>
 <section class="card"><p class="passo">Etiquetas de kit pronto · 10x15</p>
   <p class="hist" style="margin:0 0 10px">Para colar nos kits já montados. Sai na impressora escolhida lá em cima.</p>
@@ -925,6 +961,11 @@ async function imprimirKitPronto(){if(semImpressora())return;const id=$('#kitEtq
 function canaisEscolhidos(){return [...document.querySelectorAll('#canais input:checked')].map(i=>i.value);}
 async function carregarCanais(){try{const r=await api('/kit/api/canais');const salvo=JSON.parse(localStorage.getItem('canais')||'null');
  $('#canais').innerHTML=r.canais.map(c=>`<label style="margin-right:14px;font-size:16px;white-space:nowrap"><input type="checkbox" value="${c}" ${!salvo||salvo.includes(c)?'checked':''}> ${c}</label>`).join('')+(r.fora&&r.fora.length?` <span>(fora do app: ${r.fora.join(', ')})</span>`:'');
- $('#canais').onchange=()=>{localStorage.setItem('canais',JSON.stringify(canaisEscolhidos()));foco();};}catch(e){$('#canais').textContent='erro ao carregar';}}
-carregarCanais();carregarKits();carregarResumo();foco();
+ $('#canais').onchange=()=>{localStorage.setItem('canais',JSON.stringify(canaisEscolhidos()));carregarFila();foco();};}catch(e){$('#canais').textContent='erro ao carregar';}}
+async function carregarFila(){try{const r=await api('/kit/api/fila?canais='+encodeURIComponent(canaisEscolhidos().join(',')));
+ $('#tabFila').innerHTML='<tr class="hist"><th style="text-align:left;padding:6px">Kit</th><th style="text-align:right;padding:6px">Só o kit (1 bipe)</th><th style="text-align:right;padding:6px">Kit + outras peças</th></tr>'+
+ r.kits.map(k=>`<tr style="border-top:1px solid #e4e7ec"><td style="padding:8px 6px"><b>${k.nome}</b> <span class="hist">${k.sku}</span></td><td style="text-align:right;padding:8px 6px;font-size:24px;font-weight:700">${k.so}</td><td style="text-align:right;padding:8px 6px;font-size:20px">${k.misto}</td></tr>`).join('');
+ $('#filaInfo').textContent=`${r.pendentes} separações pendentes nos marketplaces marcados (últimos dias)`+(r.carregando?` · ainda conferindo ${r.carregando}, os números podem subir`:'')+'. Atualiza sozinho a cada minuto.';
+ }catch(e){$('#tabFila').innerHTML='<tr><td class="hist">erro ao carregar a fila</td></tr>';}}
+carregarCanais().then(carregarFila);setInterval(carregarFila,60000);carregarKits();carregarResumo();foco();
 </script></body></html>"""
