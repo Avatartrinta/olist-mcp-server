@@ -40,10 +40,10 @@ from starlette.routing import Route
 
 CHECKOUT_KEY = os.environ.get("CHECKOUT_KEY", "")
 # IDs dos produtos tipo K (kits) liberados para checkout de uma bipagem.
-# Padrão: Kit 7 Branco/Preto (KIT-052-BR/PT), KIT-057-PT e KIT-065-2. Kit sem EAN é bipado pelo SKU (Code128).
+# Padrão: Kit 7 Branco/Preto (KIT-052-BR/PT), KIT-057-PT, KIT-065-2 e KIT06-OR-PMG-1/2. Kit sem EAN é bipado pelo SKU (Code128).
 KIT_IDS = [
     int(x)
-    for x in os.environ.get("CHECKOUT_KITS", "846770363,846771056,852060200,858431768").replace(" ", "").split(",")
+    for x in os.environ.get("CHECKOUT_KITS", "846770363,846771056,852060200,858431768,860076999,860077003").replace(" ", "").split(",")
     if x
 ]
 OPERADORES = [x.strip() for x in os.environ.get("CHECKOUT_OPERADORES", "").split(",") if x.strip()]
@@ -683,7 +683,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
 
     # ------------------------------------------------- etiqueta de kit pronto (10x15)
     NOMES_KIT = {"KIT-052-BR": "KIT 7 BRANCO", "KIT-052-PT": "KIT 7 PRETO",
-                 "KIT-057-PT": "KIT TAÇAS PRETO", "KIT-065-2": "KIT TAÇAS BRANCO"}
+                 "KIT-057-PT": "KIT TAÇAS PRETO", "KIT-065-2": "KIT TAÇAS BRANCO",
+                 "KIT06-OR-PMG-1": "KIT 6 ORG. PRETO", "KIT06-OR-PMG-2": "KIT 6 ORG. BRANCO"}
 
     def zpl_txt(t: str) -> str:
         return str(t).replace("^", " ").replace("~", " ")
