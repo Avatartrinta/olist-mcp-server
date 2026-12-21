@@ -442,7 +442,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                         res_aviso = f"Agrupamento {alvo['identificacao']} da equipe foi concluído para liberar a etiqueta."
                     concluido = True
                     continue
-                if tentativa == 7 or "instantes" not in msg:
+                if tentativa == 7 or not ("instantes" in msg or "parâmetros logísticos" in msg or "parametros logisticos" in msg):
                     raise CheckoutErro(f"{e} (pedido já está embalado; use Reimprimir etiqueta)") from e
                 await asyncio.sleep(3)
         res = {"agrupamento": alvo.get("identificacao") or str(alvo["id"]), "urls": []}
