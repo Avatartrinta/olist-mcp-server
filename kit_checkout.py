@@ -58,7 +58,7 @@ CANAIS_FORA = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_FORA",
 
 # Canais em que o app só marca embalado e não mexe em agrupamento nem etiqueta (a etiqueta sai pelo
 # Olist, que já enviou/agrupou o pedido). Padrão: TikTok (pedido do Nicolas, 21/12).
-CANAIS_SO_EMBALAR = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_SO_EMBALAR", "TIKTOK").split(",")
+CANAIS_SO_EMBALAR = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_SO_EMBALAR", "").split(",")
                      if x.strip()]
 
 
@@ -68,8 +68,8 @@ def canal_so_embalar(nome: str) -> bool:
 
 
 def canal_fora(nome: str) -> bool:
-    if canal_so_embalar(nome):
-        return False
+    if canal_so_embalar(nome) or "TIKTOK" in (nome or "").upper().replace(" ", ""):
+        return False  # TikTok voltou ao app em 21/12 (conclui o agrupamento como na Shopee)
     n = (nome or "").upper().replace(" ", "")
     return any(c.replace(" ", "") in n for c in CANAIS_FORA)
 
@@ -337,6 +337,21 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
 
     async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None, busca_completa: bool = False,
                        so_buscar: bool = False) -> dict:
+        try:
+            return await _etiqueta(pedido, id_nf, impressora, busca_completa, so_buscar)
+        except CheckoutErro as e:
+            # TikTok: se a Olist não concluir/liberar, tenta a etiqueta direto da TikTok Shop
+            if TIKTOK_MCP_TOKEN and "TIKTOK" in ((pedido.get("ecommerce") or {}).get("nome") or "").upper().replace(" ", ""):
+                try:
+                    res = await etiqueta_tiktok(pedido, impressora)
+                    res["avisoAgrupamento"] = f"Olist recusou ({e}); etiqueta veio direto do TikTok."
+                    return res
+                except CheckoutErro as e2:
+                    raise CheckoutErro(f"{e} | TikTok: {e2}") from e2
+            raise
+
+    async def _etiqueta(pedido: dict, id_nf: int, impressora: int | None = None, busca_completa: bool = False,
+                        so_buscar: bool = False) -> dict:
         """Garante a NF num agrupamento do dia e devolve as URLs da etiqueta."""
         t0 = time.time()
         forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
@@ -389,7 +404,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 if busca_completa:
                     raise
                 # já está num agrupamento concluído (ex.: da equipe): procura em todos
-                return await etiqueta(pedido, id_nf, impressora, busca_completa=True)
+                return await _etiqueta(pedido, id_nf, impressora, busca_completa=True)
             alvo = {"id": criado["id"], "identificacao": ""}
             det = await tiny("GET", f"/expedicao/{alvo['id']}")
             exp = exp_da_nf(det)
@@ -535,7 +550,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                         continue
                     sit = int(venda.get("situacao") or 0)
                     # cancelado, enviado, entregue (TikTok: já enviado pelo Olist ainda pode ser embalado aqui)
-                    if sit == 2 or (sit in (5, 6) and not canal_so_embalar(canal)):
+                    if sit == 2 or (sit in (5, 6) and not (canal_so_embalar(canal) or "TIKTOK" in canal.upper().replace(" ", ""))):
                         continue
                     if not (sep.get("notaFiscal") or {}).get("id"):
                         continue
@@ -588,7 +603,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             if MODO_EXPEDICAO == "auto":
                 try:
                     so_b = canal_so_embalar(resultado["canal"])
-                    ped = (await tiny("GET", f"/pedidos/{int(venda['id'])}") if so_b else
+                    tt = "TIKTOK" in resultado["canal"].upper().replace(" ", "")
+                    ped = (await tiny("GET", f"/pedidos/{int(venda['id'])}") if (so_b or tt) else
                            {"id": venda.get("id"), "transportador": {"formaEnvio": sep.get("formaEnvio")}})
                     resultado.update(await etiqueta(ped, int(sep["notaFiscal"]["id"]), impressora, so_buscar=so_b))
                 except CheckoutErro as e:
