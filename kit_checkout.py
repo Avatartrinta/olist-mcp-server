@@ -56,12 +56,34 @@ PRINTNODE_URL = "https://api.printnode.com"
 CANAIS_FORA = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_FORA", "FBA,TIKTOK").split(",") if x.strip()]
 
 
+# Canais em que o app só marca embalado e não mexe em agrupamento nem etiqueta (a etiqueta sai pelo
+# Olist, que já enviou/agrupou o pedido). Padrão: TikTok (pedido do Nicolas, 21/12).
+CANAIS_SO_EMBALAR = [x.strip().upper() for x in os.environ.get("CHECKOUT_CANAIS_SO_EMBALAR", "TIKTOK").split(",")
+                     if x.strip()]
+
+
+def canal_so_embalar(nome: str) -> bool:
+    n = (nome or "").upper().replace(" ", "")
+    return any(c.replace(" ", "") in n for c in CANAIS_SO_EMBALAR)
+
+
 def canal_fora(nome: str) -> bool:
+    if canal_so_embalar(nome):
+        return False
     n = (nome or "").upper().replace(" ", "")
     return any(c.replace(" ", "") in n for c in CANAIS_FORA)
+
+
+# Etiqueta TikTok direto da TikTok Shop, pelo servidor MCP do TikTok no Railway (ele guarda e renova o token).
+TIKTOK_MCP_URL = os.environ.get("TIKTOK_MCP_URL", "https://tiktokshop-mcp-production.up.railway.app/mcp")
+TIKTOK_MCP_TOKEN = os.environ.get("TIKTOK_MCP_TOKEN", "")
+
+AVISO_SO_EMBALAR = ("Etiqueta não veio: o pedido precisa estar num agrupamento CONCLUÍDO no Olist "
+                    "(o app não cria nem conclui agrupamento deste canal). Conclua lá e use Reimprimir.")
 # Marketplaces que a tela deixa escolher no modo fila (nome na tela -> trecho do nome do canal no Olist).
 GRUPOS_CANAL = [("Mercado Livre", "MERCADO"), ("Shopee", "SHOPEE"), ("Shein", "SHEIN"),
-                ("Magalu", "MAGA"), ("Amazon", "AMAZON"), ("Loja Integrada", "LOJAINTEGRADA")]
+                ("Magalu", "MAGA"), ("Amazon", "AMAZON"), ("TikTok", "TIKTOK"),
+                ("Loja Integrada", "LOJAINTEGRADA")]
 
 
 def grupo_canal(nome: str) -> str:
@@ -264,17 +286,73 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(evento, ensure_ascii=False) + "\n")
 
-    async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None, busca_completa: bool = False) -> dict:
+    async def tiktok_api(method: str, path: str, query: dict | None = None) -> dict:
+        corpo = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "chamar_api", "arguments": {"method": method, "path": path, "query": query or {}}}}
+        async with httpx.AsyncClient(timeout=30) as cli:
+            r = await cli.post(TIKTOK_MCP_URL, json=corpo,
+                               headers={"Authorization": f"Bearer {TIKTOK_MCP_TOKEN}",
+                                        "Accept": "application/json, text/event-stream"})
+        if r.status_code != 200:
+            raise CheckoutErro(f"Servidor do TikTok respondeu {r.status_code}.")
+        txt = r.text
+        if "data:" in txt and not txt.lstrip().startswith("{"):  # resposta em SSE
+            txt = next((l[5:].strip() for l in txt.splitlines() if l.startswith("data:")), "{}")
+        resp = json.loads(txt)
+        conteudo = ((resp.get("result") or {}).get("content") or [{}])[0].get("text") or "{}"
+        return json.loads(conteudo)
+
+    async def etiqueta_tiktok(pedido: dict, impressora: int | None = None) -> dict:
+        """Etiqueta do TikTok direto da TikTok Shop (o Olist só libera com agrupamento concluído)."""
+        if not TIKTOK_MCP_TOKEN:
+            raise CheckoutErro("Falta a variável TIKTOK_MCP_TOKEN no Railway para puxar etiqueta do TikTok.")
+        id_tt = str((pedido.get("ecommerce") or {}).get("numeroPedidoEcommerce") or pedido.get("numeroOrdemCompra") or "")
+        if not id_tt:
+            raise CheckoutErro("Pedido sem número do TikTok.")
+        r = await tiktok_api("GET", "/order/202309/orders", {"ids": id_tt})
+        pedidos = ((r.get("data") or {}).get("orders")) or []
+        if not pedidos:
+            raise CheckoutErro(f"TikTok não achou o pedido {id_tt}: {r.get('message')}")
+        tt = pedidos[0]
+        if tt.get("status") == "CANCELLED":
+            raise CheckoutErro("Pedido CANCELADO no TikTok. Não envie.")
+        pacotes = [p.get("id") for p in tt.get("packages") or [] if p.get("id")]
+        if not pacotes:
+            raise CheckoutErro("TikTok ainda não criou o pacote deste pedido (envio não foi organizado).")
+        res = {"agrupamento": "TikTok", "urls": []}
+        for pac in pacotes:
+            d = await tiktok_api("GET", f"/fulfillment/202309/packages/{pac}/shipping_documents",
+                                 {"document_type": "SHIPPING_LABEL", "document_size": "A6", "document_format": "PDF"})
+            url = (d.get("data") or {}).get("doc_url")
+            if not url:
+                raise CheckoutErro(f"TikTok não deu a etiqueta: {d.get('message')}")
+            res["urls"].append(url)
+        if impressora and PRINTNODE_API_KEY:
+            try:
+                await printnode(impressora, res, pedido)
+                res["impresso"] = True
+            except Exception as e:  # noqa: BLE001
+                res["avisoImpressao"] = f"PrintNode falhou: {e}"
+        return res
+
+    async def etiqueta(pedido: dict, id_nf: int, impressora: int | None = None, busca_completa: bool = False,
+                       so_buscar: bool = False) -> dict:
         """Garante a NF num agrupamento do dia e devolve as URLs da etiqueta."""
         t0 = time.time()
         forma = ((pedido.get("transportador") or {}).get("formaEnvio") or {}).get("id")
         id_venda = int(pedido.get("id") or 0)
+        if so_buscar:
+            if TIKTOK_MCP_TOKEN and "TIKTOK" in ((pedido.get("ecommerce") or {}).get("nome") or "").upper().replace(" ", ""):
+                return await etiqueta_tiktok(pedido, impressora)
+            busca_completa = True
         conhecido = mapa_exp.get(str(id_venda))
         if conhecido:
             agrupamentos = [{"id": conhecido["ag"], "identificacao": conhecido.get("ident", "")}]
         else:
             dia = hoje().isoformat()
-            r = await tiny("GET", "/expedicao", params={"dataInicial": dia, "dataFinal": dia, "limit": 100})
+            # TikTok pode ter sido agrupado/enviado no Olist em dias anteriores
+            ini = (hoje() - datetime.timedelta(days=FILA_DIAS)).isoformat() if so_buscar else dia
+            r = await tiny("GET", "/expedicao", params={"dataInicial": ini, "dataFinal": dia, "limit": 100})
             agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
             # Agrupamentos já concluídos (0 objetos em aberto) são, quase sempre, os que o próprio app
             # criou para um pedido só: pular evita uma chamada à Olist por pedido já embalado no dia.
@@ -300,6 +378,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             if exp:
                 alvo = a
                 break
+        if not exp and so_buscar:
+            raise CheckoutErro(AVISO_SO_EMBALAR)
         if not exp:
             # Agrupamento só deste pedido: a Shopee só entrega a etiqueta com o
             # agrupamento concluído, e assim não mexemos nos agrupamentos da equipe.
@@ -327,6 +407,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 break
             except CheckoutErro as e:
                 msg = str(e).lower()
+                if "conclu" in msg and so_buscar:
+                    raise CheckoutErro(AVISO_SO_EMBALAR) from e
                 if "conclu" in msg and not concluido:
                     # A API só dá a etiqueta com o agrupamento concluído. Se o pedido já está num
                     # agrupamento da equipe, conclui esse agrupamento (pedido do Nicolas, 18/12).
@@ -451,7 +533,9 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     venda = sep.get("venda") or {}
                     if not sep.get("formaEnvio") or canal_fora(canal):
                         continue
-                    if int(venda.get("situacao") or 0) in (2, 5, 6):  # cancelado, enviado, entregue
+                    sit = int(venda.get("situacao") or 0)
+                    # cancelado, enviado, entregue (TikTok: já enviado pelo Olist ainda pode ser embalado aqui)
+                    if sit == 2 or (sit in (5, 6) and not canal_so_embalar(canal)):
                         continue
                     if not (sep.get("notaFiscal") or {}).get("id"):
                         continue
@@ -503,8 +587,10 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                          "kit": kit["sku"], "idPedido": venda.get("id")}
             if MODO_EXPEDICAO == "auto":
                 try:
-                    resultado.update(await etiqueta({"id": venda.get("id"), "transportador": {"formaEnvio": sep.get("formaEnvio")}},
-                                                    int(sep["notaFiscal"]["id"]), impressora))
+                    so_b = canal_so_embalar(resultado["canal"])
+                    ped = (await tiny("GET", f"/pedidos/{int(venda['id'])}") if so_b else
+                           {"id": venda.get("id"), "transportador": {"formaEnvio": sep.get("formaEnvio")}})
+                    resultado.update(await etiqueta(ped, int(sep["notaFiscal"]["id"]), impressora, so_buscar=so_b))
                 except CheckoutErro as e:
                     resultado["avisoEtiqueta"] = str(e)
             registrar({"operador": operador, "pedido": venda.get("numero"), "idPedido": venda.get("id"),
@@ -628,7 +714,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                     resultado["avisoEtiqueta"] = "Pedido sem nota fiscal: embalado, mas sem etiqueta."
                 else:
                     try:
-                        resultado.update(await etiqueta(pedido, int(id_nf), corpo.get("impressora")))
+                        resultado.update(await etiqueta(pedido, int(id_nf), corpo.get("impressora"), so_buscar=canal_so_embalar(
+                            (pedido.get("ecommerce") or {}).get("nome", ""))))
                     except CheckoutErro as e:
                         resultado["avisoEtiqueta"] = str(e)
             registrar({"operador": operador, "pedido": pedido.get("numeroPedido"), "idPedido": pedido["id"],
@@ -653,7 +740,8 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
             id_nf = ((sep or {}).get("notaFiscal") or {}).get("id") or pedido.get("idNotaFiscal")
             if not id_nf:
                 raise CheckoutErro("Pedido sem nota fiscal.")
-            return JSONResponse(await etiqueta(pedido, int(id_nf), corpo.get("impressora"), busca_completa=True))
+            return JSONResponse(await etiqueta(pedido, int(id_nf), corpo.get("impressora"), busca_completa=True,
+                                               so_buscar=canal_so_embalar((pedido.get("ecommerce") or {}).get("nome", ""))))
         except CheckoutErro as e:
             return JSONResponse({"erro": str(e)}, status_code=400)
         except Exception as e:  # noqa: BLE001
