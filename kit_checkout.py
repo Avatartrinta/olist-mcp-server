@@ -151,7 +151,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
 
     # ------------------------------------------------------------------ util
     async def tiny(method, path, **kw):
-        for espera in (2, 4, 8, 15):  # 429 = limite de chamadas por minuto da Olist
+        for espera in (2, 4, 8, 15, 20):  # 429 = limite de chamadas por minuto da Olist
             try:
                 return await tiny_request(method, path, **kw)
             except httpx.HTTPStatusError as e:
@@ -901,15 +901,25 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"erro": f"Erro inesperado: {e}"}, status_code=500)
 
+    # Um bipe por vez: vários bipes no mesmo segundo estouravam o limite de chamadas da Olist (429)
+    # e parte dos pedidos ficava sem etiqueta (21/12). Agora eles entram numa fila e saem em ordem.
+    trava_bipe = asyncio.Lock()
+
+    def em_fila(handler):
+        async def rodar(request: Request):
+            async with trava_bipe:
+                return await handler(request)
+        return rodar
+
     return [
         Route("/kit", pagina),
         Route("/kit/api/kits", api_kits),
         Route("/kit/api/canais", api_canais),
         Route("/kit/api/fila", api_fila),
         Route("/kit/api/etiqueta-kit", api_etiqueta_kit, methods=["POST"]),
-        Route("/kit/api/pedido", api_pedido, methods=["POST"]),
-        Route("/kit/api/concluir", api_concluir, methods=["POST"]),
-        Route("/kit/api/etiqueta", api_etiqueta, methods=["POST"]),
+        Route("/kit/api/pedido", em_fila(api_pedido), methods=["POST"]),
+        Route("/kit/api/concluir", em_fila(api_concluir), methods=["POST"]),
+        Route("/kit/api/etiqueta", em_fila(api_etiqueta), methods=["POST"]),
         Route("/kit/api/resumo", api_resumo),
         Route("/kit/api/impressoras", api_impressoras),
     ]
