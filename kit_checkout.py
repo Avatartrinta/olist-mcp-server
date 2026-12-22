@@ -366,7 +366,10 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         else:
             dia = hoje().isoformat()
             # TikTok pode ter sido agrupado/enviado no Olist em dias anteriores
-            ini = (hoje() - datetime.timedelta(days=FILA_DIAS)).isoformat() if so_buscar else dia
+            # Busca completa (Reimprimir, ou quando a Olist recusa criar agrupamento porque o pedido já está
+            # em outro): olha também os agrupamentos dos dias anteriores (ex.: pedido agrupado em 19/12 e
+            # reimpresso em 22/12).
+            ini = (hoje() - datetime.timedelta(days=max(FILA_DIAS, 7))).isoformat() if (so_buscar or busca_completa) else dia
             r = await tiny("GET", "/expedicao", params={"dataInicial": ini, "dataFinal": dia, "limit": 100})
             agrupamentos = [a for a in r.get("itens") or [] if (a.get("formaEnvio") or {}).get("id") == forma]
             # Agrupamentos já concluídos (0 objetos em aberto) são, quase sempre, os que o próprio app
@@ -861,7 +864,7 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
         if not autorizado(request):
             return sem_acesso()
         return JSONResponse({"canais": [g for g, _ in GRUPOS_CANAL] + ["Outros"],
-                             "fora": CANAIS_FORA})
+                             "fora": [c for c in CANAIS_FORA if c.replace(" ", "") != "TIKTOK"]})
 
     async def api_kits(request: Request):
         if not autorizado(request):
