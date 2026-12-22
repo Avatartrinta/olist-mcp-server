@@ -361,8 +361,20 @@ def build_routes(tiny_request, data_dir: Path) -> list[Route]:
                 return await etiqueta_tiktok(pedido, impressora)
             busca_completa = True
         conhecido = mapa_exp.get(str(id_venda))
+        por_pedido = []
+        if not conhecido and id_venda:
+            # A Olist acha o agrupamento do pedido numa chamada só (vale para agrupamentos de qualquer dia).
+            try:
+                r = await tiny("GET", "/expedicao", params={"idPedido": id_venda})
+                por_pedido = r.get("itens") or []
+            except CheckoutErro:
+                por_pedido = []
+            if len(por_pedido) > 5:  # filtro ignorado pela Olist: não confiar
+                por_pedido = []
         if conhecido:
             agrupamentos = [{"id": conhecido["ag"], "identificacao": conhecido.get("ident", "")}]
+        elif por_pedido:
+            agrupamentos = sorted(por_pedido, key=lambda a: int(a["id"]), reverse=True)
         else:
             dia = hoje().isoformat()
             # TikTok pode ter sido agrupado/enviado no Olist em dias anteriores
