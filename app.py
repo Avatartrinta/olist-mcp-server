@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS conferencias (
   faltando jsonb NOT NULL DEFAULT '[]', observacao text NOT NULL DEFAULT '',
   recebida_em timestamptz NOT NULL DEFAULT now(), alterada_em timestamptz NOT NULL DEFAULT now());
 ALTER TABLE conferencias ADD COLUMN IF NOT EXISTS registrada_em timestamptz;
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS chegou_em date, ADD COLUMN IF NOT EXISTS anuncios jsonb;
 CREATE TABLE IF NOT EXISTS midias (
   id uuid PRIMARY KEY, devolucao_id int NOT NULL REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   arquivo text NOT NULL, mime text NOT NULL, tamanho bigint NOT NULL, criada_em timestamptz NOT NULL DEFAULT now());
@@ -632,6 +633,12 @@ PARADA = "(d.movimento_em < now() - interval '5 days' OR (d.previsao IS NULL AND
 ATRASADA = f"(d.postada_em IS NOT NULL AND coalesce(d.previsao < now() OR {PARADA}, false))"
 # o app começou nesse dia: pacote entregue antes pode ter passado pela bancada sem bipe
 INICIO_APP = "timestamptz '2026-12-27 00:00-03'"
+# Onsite: a Amazon dá 7 dias depois da chegada para registrar no T-REX. Vale a data corrigida à mão,
+# depois o dia em que o pacote sem aviso foi bipado e, por fim, o dia da conferência
+CHEGADA = ("coalesce(d.chegou_em, (CASE WHEN d.manual THEN d.criada_em END AT TIME ZONE 'America/Sao_Paulo')::date, "
+           "(c.recebida_em AT TIME ZONE 'America/Sao_Paulo')::date)")
+REGISTRAR_ATE = f"(CASE WHEN d.canal='{ONSITE}' AND c.registrada_em IS NULL THEN {CHEGADA} + 7 END)"
+HOJE = "(now() AT TIME ZONE 'America/Sao_Paulo')::date"
 FILTROS = {
     "conferir": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
     "responder": "c.devolucao_id IS NULL AND d.etapa='responder' AND d.prazo > now()",
@@ -641,7 +648,9 @@ FILTROS = {
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
     "compensar": "d.compensar_ate > now() AND r.devolucao_id IS NULL",
     "reclamacoes": "d.tipo='reclamacao' AND d.caso='aberto'",
-    "registrar": f"d.canal='{ONSITE}' AND c.devolucao_id IS NOT NULL AND c.registrada_em IS NULL",
+    "registrar": f"{REGISTRAR_ATE} IS NOT NULL",
+    "registrar_perto": f"{REGISTRAR_ATE} BETWEEN {HOJE} AND {HOJE} + 2",
+    "registrar_vencido": f"{REGISTRAR_ATE} < {HOJE}",
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
     "contestando": "r.contestacao = 'aberta'",
     "resultado": "c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL",
@@ -654,10 +663,11 @@ NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em,
                   "((n.pedido <> '' AND (n.pedido = d.pedido OR n.pedido = ANY(d.codigos))) OR (n.venda_chave <> '' AND n.venda_chave = d.nota->>'chave')) "
                   "ORDER BY n.id DESC LIMIT 1) nd ON true")
 JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO}"
-ORDEM = {"conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": "c.recebida_em",
+ORDEM = {"conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
          "contestando": "r.alterado_em", "vencidas": "d.prazo DESC NULLS LAST", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
-           "d.afeta_reputacao, d.criada_em, d.itens, d.manual, d.tipo, d.caso, d.decisao, d.decidida_em, d.reembolso, d.reembolso_em, d.pago_por, d.compensado, d.compensar_ate, c.estado, c.recebida_em, u.nome AS conferida_por")
+           "d.afeta_reputacao, d.criada_em, d.itens, d.manual, d.tipo, d.caso, d.decisao, d.decidida_em, d.reembolso, d.reembolso_em, d.pago_por, d.compensado, d.compensar_ate, c.estado, c.recebida_em, u.nome AS conferida_por, "
+           f"{REGISTRAR_ATE} AS registrar_ate")
 
 
 def saida(d, codigo: int = 200) -> Response:
@@ -722,7 +732,8 @@ async def api_painel(req: Request):
                                f"count(*) FILTER (WHERE {f['caminho']}) AS caminho {JUNCAO_TUDO} GROUP BY 1 ORDER BY 2 DESC, 1", (dias, dias)),
         "motivos": await sql(f"SELECT d.motivo AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
         "produtos": await sql(f"SELECT coalesce(d.itens->0->>'nome', 'Sem produto') AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
-        "urgentes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE c.devolucao_id IS NULL AND d.prazo > now() AND d.etapa IN ('responder', 'chegou') ORDER BY d.prazo LIMIT 4"),
+        "urgentes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE (c.devolucao_id IS NULL AND d.prazo > now() AND d.etapa IN ('responder', 'chegou')) "
+                              f"OR {REGISTRAR_ATE} <= {HOJE} + 2 ORDER BY coalesce({REGISTRAR_ATE}::timestamptz, d.prazo) LIMIT 6"),
     })
 
 
@@ -931,18 +942,18 @@ async def achar(req: Request) -> dict:
     return d
 
 
-def sugestao(d: dict, c: dict | None) -> dict | None:
+def sugestao(d: dict, c: dict | None, ate: datetime.date | None = None) -> dict | None:
     """Próximo passo conforme o estado marcado (tabela do estudo)."""
     if not c:
         return None
     e = c["estado"]
     if d["canal"] == ONSITE:
         if c["registrada_em"]:
-            return {"tipo": "aceitar", "texto": "Registrada no C Return."}
-        limite = f"A Amazon dá 7 dias a partir da chegada: até {(c['recebida_em'] + datetime.timedelta(days=7)).astimezone(BRT):%d/%m}. "
+            return {"tipo": "aceitar", "texto": "Registrada no T-REX."}
+        limite = f"A Amazon dá 7 dias a partir da chegada: até {ate:%d/%m}. "
         if e == "perfeito":
-            return {"tipo": "registrar", "texto": "Registre agora no C Return, da Amazon, e devolva o produto ao estoque Onsite. " + limite.strip()}
-        return {"tipo": "registrar", "texto": f"Registre agora no C Return com o estado real ({ESTADOS[e].lower()}). " + limite +
+            return {"tipo": "registrar", "texto": "Registre agora no T-REX, da Amazon, e devolva o produto ao estoque Onsite. " + limite.strip()}
+        return {"tipo": "registrar", "texto": f"Registre agora no T-REX com o estado real ({ESTADOS[e].lower()}). " + limite +
                                              "As fotos ficam guardadas aqui para pedir o reembolso ao Suporte ao Vendedor da Amazon."}
     if d["canal"] == AMAZON_PROPRIO and e in ("incompleto", "avariado", "trocado", "vazio"):
         return {"tipo": "contestar", "texto": "Se a Amazon já debitou o pedido, abra um SAFE-T com as fotos. São 7 dias corridos a partir da entrega ou do aviso de reembolso, o que vier primeiro."}
@@ -972,9 +983,38 @@ async def api_detalhe(req: Request):
     if nd:
         nd["situacao"] = canais.SITUACAO_NOTA.get(nd["situacao"], nd["situacao"])
     d.pop("codigos")
+    registro = await registro_onsite(d) if d["canal"] == ONSITE else None
     em = await sql("SELECT estado, detalhe FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
-    return saida({"emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c), "resultado": res, "nota_devolucao": nd,
+    return saida({"emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
                   "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS}})
+
+
+async def registro_onsite(d: dict) -> dict:
+    """Prazo e dados que o T-REX, da Amazon, pede para registrar a devolução do Onsite."""
+    if d["anuncios"] is None and canais.AMAZON_PEDIDO.fullmatch(d["pedido"] or "") and canais.amazon.configurado:
+        d["anuncios"] = await canais.talvez(canais.anuncios_do_pedido(d["pedido"]))
+        if d["anuncios"]:
+            await sql("UPDATE devolucoes SET anuncios=%s WHERE id=%s", (Jsonb(d["anuncios"]), d["id"]))
+    x = await sql(f"SELECT {CHEGADA} AS chegou, {REGISTRAR_ATE} AS ate, {HOJE} AS hoje {JUNCAO} WHERE d.id=%s", (d["id"],), um=True)
+    return {**x, "anuncios": d.pop("anuncios") or [], "rma": d["rastreio"] or (d["chave"].removeprefix("avulsa-") if not d["pedido"] else "")}
+
+
+async def api_chegada(req: Request):
+    """Corrige o dia em que o pacote do Onsite chegou, quando ele só foi bipado depois."""
+    u = await usuario(req)
+    d = await achar(req)
+    if d["canal"] != ONSITE:
+        raise Recusa("Só as devoluções do FBA Onsite usam a data de chegada.")
+    hoje = datetime.datetime.now(BRT).date()
+    try:
+        dia = datetime.date.fromisoformat(str((await corpo(req)).get("dia")))
+    except ValueError:
+        raise Recusa("Data inválida.") from None
+    if not hoje - datetime.timedelta(days=90) <= dia <= hoje:
+        raise Recusa("A chegada precisa ser de hoje ou dos últimos 90 dias.")
+    await sql("UPDATE devolucoes SET chegou_em=%s WHERE id=%s", (dia, d["id"]))
+    await evento(d["id"], u, "data de chegada corrigida", {"dia": dia.isoformat()})
+    return await api_detalhe(req)
 
 
 async def api_conferir(req: Request):
@@ -1004,11 +1044,11 @@ async def api_registrar(req: Request):
     u = await usuario(req)
     d, feito = await achar(req), bool((await corpo(req)).get("feito"))
     if d["canal"] != ONSITE:
-        raise Recusa("Só as devoluções do FBA Onsite passam pelo C Return.")
+        raise Recusa("Só as devoluções do FBA Onsite passam pelo T-REX.")
     r = await sql("UPDATE conferencias SET registrada_em=CASE WHEN %s THEN now() END WHERE devolucao_id=%s RETURNING devolucao_id", (feito, d["id"]), um=True)
     if not r:
         raise Recusa("Conclua a conferência antes.")
-    await evento(d["id"], u, "registrada no C Return" if feito else "registro no C Return desfeito")
+    await evento(d["id"], u, "registrada no T-REX" if feito else "registro no T-REX desfeito")
     return await api_detalhe(req)
 
 
@@ -1287,10 +1327,10 @@ async def api_resumo(req: Request):
 def pendencias(x: dict) -> str:
     """O que ainda falta fazer numa devolução já conferida."""
     if not x["estado"]:
-        return "Conferir" if x["etapa"] == "chegou" else ""
+        return ("Conferir" + (f", Registrar no T-REX até {x['registrar_ate']:%d/%m}" if x["registrar_ate"] else "")) if x["etapa"] == "chegou" else ""
     falta = []
     if x["canal"] == ONSITE and not x["registrada_em"]:
-        falta.append("Registrar no C Return")
+        falta.append(f"Registrar no T-REX até {x['registrar_ate']:%d/%m}")
     if x["estado"] != "vazio" and (x["nota"] or {}).get("id"):
         if not x["nd_numero"]:
             falta.append("Emitir nota de devolução")
@@ -1335,7 +1375,8 @@ RELATORIO = [
     ("nota_venda", "Nota de venda", 12, None, lambda x: (x["nota"] or {}).get("numero")), ("nota_devolucao", "Nota de devolução", 12, None, lambda x: x["nd_numero"]),
     ("nota_situacao", "Situação da nota de devolução", 18, None, lambda x: canais.SITUACAO_NOTA.get(x["nd_situacao"])),
     ("nota_em", "Nota de devolução em", 12, DATA, lambda x: x["nd_em"]),
-    ("registrada", "Registrada no C Return", 14, DATA, lambda x: _dia(x["registrada_em"])), ("falta", "O que falta", 45, None, pendencias),
+    ("registrada", "Registrada no T-REX", 14, DATA, lambda x: _dia(x["registrada_em"])),
+    ("registrar_ate", "Registrar no T-REX até", 14, DATA, lambda x: x["registrar_ate"]), ("falta", "O que falta", 45, None, pendencias),
     ("rastreio", "Rastreio", 24, None, lambda x: x["rastreio"]),
 ]
 
@@ -1465,7 +1506,7 @@ async def api_reembolsos(req: Request):
 
 
 async def linhas_relatorio(onde: str = "", args=(), ordem: str = "d.criada_em DESC", corte: str = "") -> list[dict]:
-    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, u.nome AS por, "
+    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, {REGISTRAR_ATE} AS registrar_ate, u.nome AS por, "
                      f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
                      f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO_TUDO} {onde} ORDER BY {ordem}, d.id DESC {corte}", args)
 
@@ -1553,7 +1594,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
     Route("/api/painel", api_painel), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
-    Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/fotos", api_fotos),
+    Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/devolucoes/{id:int}/chegada", api_chegada, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),

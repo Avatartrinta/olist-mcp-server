@@ -172,6 +172,16 @@ async def amazon_get(caminho: str, params: dict) -> dict:
     return d.get("payload") or d
 
 
+AMAZON_PEDIDO = re.compile(r"70\d-\d{7}-\d{7}")
+
+
+async def anuncios_do_pedido(pedido: str) -> list[dict]:
+    """ASIN, SKU e quantidade de cada produto do pedido. Os dados do comprador são descartados."""
+    d = await amazon_get(f"/orders/v0/orders/{pedido}/orderItems", {})
+    return [{"asin": i["ASIN"], "sku": i.get("SellerSKU") or "", "nome": i.get("Title") or "", "quantidade": i.get("QuantityOrdered") or 1}
+            for i in d.get("OrderItems") or [] if i.get("ASIN")]
+
+
 async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str, str], dict]:
     """Reembolsos lançados no extrato desde a data, somados por pedido, horário do lançamento e canal."""
     for tamanho in (100, 30, 10):

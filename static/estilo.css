@@ -145,3 +145,7 @@ label.botao:focus-within{outline:3px solid var(--pessego);outline-offset:2px}
 .relatorio td{border:0;padding:0;grid-column:1/-1}.relatorio td.numero{text-align:left}.relatorio td.c-valor{text-align:right}.relatorio td::before{content:attr(data-nome);color:var(--suave)}
 .relatorio .c-pedido,.relatorio .c-aberta,.relatorio .c-canal,.relatorio .c-valor{grid-column:auto}.relatorio .c-pedido::before,.relatorio .c-aberta::before,.relatorio .c-canal::before,.relatorio .c-valor::before,.relatorio .c-produtos::before,.relatorio .c-motivo::before{content:none}
 .relatorio .c-pedido{order:1;overflow-wrap:anywhere}.relatorio .c-pedido a{display:inline-block;padding:.35rem 0}.relatorio .c-aberta{order:2;text-align:right;padding-top:.35rem}.relatorio .c-canal{order:3;color:var(--suave)}.relatorio .c-valor{order:4;font-weight:600}.relatorio .c-produtos{order:5;font-weight:600}.relatorio td{order:6}}
+#registro{margin-top:1rem}
+.copia{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.5rem 0;border-top:1px solid var(--linha,#ddd)}
+.copia>span{min-width:0}
+.copia>span>span{display:block}

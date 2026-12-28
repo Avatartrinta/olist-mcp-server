@@ -106,6 +106,11 @@ function etqCaso(d) {
   return d.caso === 'encerrado' ? h('span', { class: 'etq' + ({ pliar: ' boa', canal: ' boa', comprador: ' atencao' }[d.decisao] || '') }, DECISAO[d.decisao]) : prazoEtq(d);
 }
 const linhaReembolso = d => Number(d.reembolso) > 0 && h('span', { class: 'forte' }, `Reembolso de ${reais(d.reembolso)}, ${PAGOU[d.pago_por]}`, Number(d.compensado) > 0 ? ` · compensação de ${reais(d.compensado)}` : '');
+// o dia vem sem hora: monta no fuso daqui para não voltar um dia
+const diaMes = t => t.slice(8, 10) + '/' + t.slice(5, 7);
+const hojeISO = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+const etqRegistro = ate => ate < hojeISO() ? h('span', { class: 'etq urgente' }, `Registro no T-REX venceu em ${diaMes(ate)}`)
+  : h('span', { class: 'etq' + (new Date(ate) - new Date(hojeISO()) <= 2 * 864e5 ? ' urgente' : '') }, `Registrar no T-REX até ${diaMes(ate)}`);
 function cartao(d, caso) {
   const it = d.itens[0], foto = it?.imagem;
   return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
@@ -114,6 +119,7 @@ function cartao(d, caso) {
       h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
         h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null))),
     d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
+    caso !== true && d.registrar_ate && h('span', {}, etqRegistro(d.registrar_ate)),
     caso === true && linhaReembolso(d),
     caso === true && d.contestacao && h('span', { class: 'suave' }, CONTESTOU[d.contestacao]),
     h('span', { class: 'suave quebra rodape' }, `${d.pedido || 'Sem pedido'} · ${caso === true && d.reembolso_em ? data(d.reembolso_em) : reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
@@ -137,11 +143,13 @@ const TAREFAS = [
   ['compensar', 'Pedir compensação à Shopee', 'A Shopee reembolsou o comprador e abriu prazo para a Pliar pedir o valor.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
   ['atrasadas', 'Cobrar as atrasadas', 'Passaram da previsão ou pararam no caminho.'],
-  ['registrar', 'Registrar no C Return', 'FBA Onsite já conferido. Falta registrar no portal da Amazon.', true],
+  ['registrar', 'Registrar no T-REX', 'FBA Onsite que já chegou. Falta registrar no T-REX (C Return), o site de devoluções da Amazon.', true],
   ['nota', 'Fazer a nota de devolução', 'Produto conferido, sem nota de devolução autorizada no Olist.'],
   ['contestando', 'Acompanhar contestações', 'Contestamos e o canal ainda não respondeu.'],
   ['resultado', 'Registrar o resultado', 'Conferidas sem anotar o que foi feito e se deu certo.'],
 ];
+const alertaRegistro = k => (k.registrar_vencido > 0 || k.registrar_perto > 0) && h('span', { class: 'forte' }, [
+  k.registrar_vencido > 0 && `${k.registrar_vencido} com prazo vencido`, k.registrar_perto > 0 && `${k.registrar_perto} ${k.registrar_perto === 1 ? 'vence' : 'vencem'} em até 2 dias`].filter(Boolean).join(', ') + '.');
 async function telaPainel() {
   const vez = ++estado.vez;
   moldura('painel', carregando());
@@ -156,8 +164,8 @@ async function telaPainel() {
       h('button', { class: 'botao cheio grande', onclick: () => { location.hash = 'receber'; } }, icone('receber'), 'Receber devolução')),
     h('section', {}, h('h2', {}, 'O que fazer agora'),
       h('ol', { class: 'tarefas' }, abertas.map(([id, titulo, ajuda, urgente]) => h('li', {}, h('button', { class: 'tarefa' + (urgente ? ' urgente' : ''), onclick: () => id === 'atrasadas' ? (location.hash = 'chegadas') : irLista(id) },
-        h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, ajuda)), icone('seta'))))),
-      emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('c return', 'C Return')).join(', ') + '.'),
+        h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, ajuda), id === 'registrar' && alertaRegistro(k)), icone('seta'))))),
+      emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('t-rex', 'T-REX')).join(', ') + '.'),
       k.vencidas > 0 && h('p', { class: 'suave' }, `${nDevolucoes(k.vencidas)} já com prazo vencido, sem conferência no app. `, h('button', { class: 'elo', onclick: () => irLista('vencidas') }, 'Ver lista'))),
     r.urgentes.length > 0 && h('section', {}, h('h2', {}, 'Prazos mais próximos'), h('ul', { class: 'lista' }, r.urgentes.map(d => cartao(d)))),
     h('div', { class: 'cabeca' }, h('h2', {}, 'Números do período'), h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(d =>
@@ -217,9 +225,9 @@ async function telaChegadas(canal) {
 }
 
 // ---------- lista ----------
-const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
-const VAZIO = { compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon em até 7 dias depois da chegada e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
+const VAZIO = { compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
+const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Abra a devolução, copie os dados, registre no T-REX (C Return) e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 async function telaLista(filtro, canal) {
   const vez = ++estado.vez;
   if (!VAZIO[filtro]) filtro = 'conferir';
@@ -505,7 +513,20 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
     });
   };
   const registro = c && d.canal === 'Amazon FBA Onsite' && h('button', { class: 'botao', style: 'margin-top:.6rem', onclick: () => com(registro, 'Salvando', async () => {
-    desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em }), resultado); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no C Return');
+    desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em }), resultado); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no T-REX');
+  const g = r.registro;
+  const linhaCopia = (nome, valor) => valor && h('div', { class: 'copia' }, h('span', { class: 'quebra' }, h('span', { class: 'suave' }, nome), h('span', { class: 'forte' }, valor)),
+    h('button', { class: 'botao', type: 'button', 'aria-label': `Copiar ${nome}`, onclick: () => copiar(valor) }, 'Copiar'));
+  const chegou = g && h('input', { type: 'date', id: 'chegou', value: g.chegou || '', max: g.hoje, onchange: () => chegou.value && com(chegou, 'Salvando', async () => { desenharDetalhe(await api(`devolucoes/${d.id}/chegada`, { dia: chegou.value }), resultado); avisar('Data de chegada salva.'); }) });
+  const blocoRegistro = g && h('section', { class: 'cartao', id: 'registro' }, h('h2', {}, 'Registro no T-REX'),
+    c?.registrada_em ? h('p', {}, `Registrada em ${hora(c.registrada_em)}.`) : g.ate ? h('p', {}, etqRegistro(g.ate)) : h('p', { class: 'suave' }, 'O prazo de 7 dias começa quando o pacote chega.'),
+    h('label', { for: 'chegou' }, 'Chegou na Pliar em'), chegou,
+    h('p', { class: 'suave' }, 'Corrija se o pacote chegou antes de ser bipado.'),
+    linhaCopia('Número do pedido', d.pedido), linhaCopia('RMA ou rastreio', g.rma), g.anuncios.map(a => linhaCopia(`ASIN · ${a.quantidade}x ${a.nome}`, a.asin)), linhaCopia('Depósito', 'SFLK'),
+    g.anuncios.length > 1 && h('p', { class: 'suave' }, 'O pedido tem mais de um produto. Registre só o que voltou.'),
+    !g.anuncios.length && h('p', { class: 'suave' }, d.pedido ? 'A Amazon não informou o ASIN agora. Abra de novo em instantes.' : 'Sem o número do pedido não dá para buscar o ASIN. Use o código da etiqueta.'),
+    c ? h('p', {}, 'Estado conferido: ', h('span', { class: 'forte' }, ESTADO[c.estado])) : h('p', { class: 'suave' }, 'Confira o produto antes de registrar.'),
+    h('p', {}, h('a', { href: 'https://trex-ext-prod-na.amazon.com/', target: '_blank', rel: 'noopener noreferrer' }, 'Abrir o T-REX')), registro);
   const blocoNota = h('div', {}, r.nota_devolucao
     ? h('p', {}, h('span', { class: 'forte' }, `Nota ${r.nota_devolucao.numero}`), ` · ${r.nota_devolucao.situacao} · ${reais(r.nota_devolucao.valor)}`)
     : h('p', { class: 'suave' }, c ? 'Ainda não há nota de devolução deste pedido no Olist.' : 'Aparece aqui depois da conferência.'));
@@ -522,11 +543,12 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   moldura(semPacote ? 'casos' : 'receber',
     h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'lista') }, 'Voltar')),
     d.compensar_ate && new Date(d.compensar_ate) > new Date() && !r.resultado && h('p', { class: 'nota urgente' }, `A Shopee reembolsou o comprador. Peça a compensação no site da Shopee até ${hora(d.compensar_ate)} e anote abaixo o que foi feito.`),
-    !semPacote && h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no C Return', c?.registrada_em, 'conferencia'],
+    !semPacote && h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no T-REX', c?.registrada_em, 'registro'],
       ['Nota de devolução', r.nota_devolucao && !['Pendente', 'Rejeitada'].includes(r.nota_devolucao.situacao), 'nota'], ['Resultado', r.resultado && r.resultado.contestacao !== 'aberta', 'resultado']]
       .filter(Boolean).map(([t, feito, alvo], i) => h('li', { class: feito ? 'feito' : null }, h('button', { onclick: () => document.getElementById(alvo).scrollIntoView({ behavior: 'smooth' }) }, h('b', {}, feito ? icone('certo') : String(i + 1)), t, feito && h('span', { class: 'so-leitor' }, ', feito'))))),
     r.sugestao && h('div', { class: 'nota ' + ({ contestar: 'urgente', registrar: '' }[r.sugestao.tipo] ?? 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
-      r.sugestao.tipo === 'contestar' && d.prazo && new Date(d.prazo) > new Date() ? ` Prazo: ${hora(d.prazo)}.` : ''), registro),
+      r.sugestao.tipo === 'contestar' && d.prazo && new Date(d.prazo) > new Date() ? ` Prazo: ${hora(d.prazo)}.` : '')),
+    c && blocoRegistro,
     h('div', { class: 'duas' },
       h('div', { class: 'pilha' },
         h('section', { class: 'cartao' },
@@ -564,6 +586,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
         grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
         blocoCausa, blocoDestino,
         h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar)))),
+    !c && blocoRegistro,
     !semPacote && h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
 }
 function notaPreenchida(n, id, resultado) {
