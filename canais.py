@@ -172,8 +172,8 @@ async def amazon_get(caminho: str, params: dict) -> dict:
     return d.get("payload") or d
 
 
-async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str], dict]:
-    """Reembolsos lançados no extrato desde a data, somados por pedido e horário do lançamento."""
+async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str, str], dict]:
+    """Reembolsos lançados no extrato desde a data, somados por pedido, horário do lançamento e canal."""
     for tamanho in (100, 30, 10):
         try:
             return await _reembolsos_amazon(desde, tamanho)
@@ -183,8 +183,8 @@ async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str], d
     return {}
 
 
-async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tuple[str, str], dict]:
-    achados: dict[tuple[str, str], dict] = {}
+async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tuple[str, str, str], dict]:
+    achados: dict[tuple[str, str, str], dict] = {}
     params = {"PostedAfter": desde.strftime("%Y-%m-%dT%H:%M:%SZ"), "MaxResultsPerPage": str(tamanho)}
     for _ in range(2000):
         d = await amazon_get("/finances/v0/financialEvents", params)
@@ -192,7 +192,7 @@ async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tup
         for lista in ("RefundEventList", "GuaranteeClaimEventList", "ChargebackEventList"):
             for ev in eventos.get(lista) or []:
                 if ev.get("AmazonOrderId") and ev.get("PostedDate"):
-                    somar_reembolso(achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"]), {"valor": 0.0, "debito": 0.0, "itens": {}}), ev)
+                    somar_reembolso(achados, ev)
         if not d.get("NextToken"):
             return achados
         params = {"NextToken": d["NextToken"], "MaxResultsPerPage": str(tamanho)}
@@ -200,11 +200,21 @@ async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tup
     raise CanalErro("extrato longo demais")
 
 
-def somar_reembolso(r: dict, ev: dict) -> None:
+def canal_do_reembolso(ev: dict, item: dict) -> str:
+    """No extrato, a venda com logística da Amazon traz SellerOrderId. Nela, só o Classic separa o imposto; no Onsite ele vem zerado."""
+    if not ev.get("SellerOrderId"):
+        return "Amazon envio próprio"
+    imposto = any(c.get("ChargeType") == "Tax" and float((c.get("ChargeAmount") or {}).get("CurrencyAmount") or 0) for c in item.get("ItemChargeAdjustmentList") or [])
+    return "Amazon FBA Classic" if imposto else "Amazon FBA Onsite"
+
+
+def somar_reembolso(achados: dict, ev: dict) -> None:
     """valor = o que voltou ao comprador; debito = o que saiu da Pliar, já com as tarifas que a Amazon devolveu."""
     def soma(linhas, campo):
         return sum(float((x.get(campo) or {}).get("CurrencyAmount") or 0) for x in linhas or [])
     for i in ev.get("ShipmentItemAdjustmentList") or []:
+        # um mesmo pedido pode misturar Onsite e Classic
+        r = achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"], canal_do_reembolso(ev, i)), {"valor": 0.0, "debito": 0.0, "itens": {}})
         voltou = -soma(i.get("ItemChargeAdjustmentList"), "ChargeAmount") - soma(i.get("PromotionAdjustmentList"), "PromotionAmount")
         r["valor"] = round(r["valor"] + voltou, 2)
         r["debito"] = round(r["debito"] + voltou - soma(i.get("ItemFeeAdjustmentList"), "FeeAmount"), 2)
@@ -465,13 +475,21 @@ async def pedido_de_venda(pedido: str) -> dict | None:
     }
 
 
-async def nota_de_venda(pedido: str) -> dict | None:
+def cfops(nota: dict) -> set[str]:
+    return {str(i.get("cfop") or "") for i in nota.get("itens") or []} - {""}
+
+
+async def nota_de_venda(pedido: str, canal: str = "", reembolso: float = 0) -> dict | None:
     """Nota de venda e peças do pedido no Olist. Não devolve dados do comprador."""
-    r = await olist_get("/notas", {"numeroPedidoEcommerce": pedido, "limit": 5})
-    notas = [n for n in r.get("itens") or [] if n.get("tipo") == "S"]
+    r = await olist_get("/notas", {"numeroPedidoEcommerce": pedido, "limit": 20})
+    # 59xx e 69xx são remessa, retorno de depósito e outras saídas, não venda
+    notas = [n for n in r.get("itens") or [] if n.get("tipo") == "S" and not any(c[:2] in ("59", "69") for c in cfops(n))]
     if not notas:
         return await pedido_de_venda(pedido)
-    n = notas[0]
+    # O pedido da Amazon pode ter várias notas, de canais diferentes: vale a do canal pedido e, no reembolso, a de valor mais próximo.
+    # Sem canal, o Classic fica por último, porque o produto dele não passa pela bancada.
+    n = min(notas, key=lambda n: (canal_olist(n) != canal if canal else canal_olist(n) == "Amazon FBA Classic",
+                                  abs(float(n.get("valor") or 0) - reembolso) if reembolso else 0))
     return {
         "id": n.get("id"), "numero": str(n.get("numero") or ""), "chave": n.get("chaveAcesso") or "",
         "data": n.get("dataEmissao"), "valor": n.get("valor") or 0,
@@ -490,6 +508,17 @@ SITUACAO_NOTA = {"1": "Pendente", "2": "Emitida", "3": "Cancelada", "4": "Aguard
                  "7": "Autorizada", "8": "Registrada", "9": "Aguardando a Sefaz", "10": "Denegada"}
 
 
+# Devolução de venda feita por cliente. A nota que a Amazon emite em toda venda do FBA (retorno do estoque que fica no armazém dela)
+# usa outros CFOPs, como 1907, 2907, 1949 e 2949, e não é devolução.
+CFOP_DEVOLUCAO = {"1201", "1202", "1410", "1411", "2201", "2202", "2410", "2411"}
+CNPJ_AMAZON = "15436940"
+
+
+def devolucao_de_cliente(n: dict) -> bool:
+    cnpj = re.sub(r"\D", "", (n.get("cliente") or {}).get("cpfCnpj") or "")
+    return cfops(n) <= CFOP_DEVOLUCAO and not (len(cnpj) == 14 and cnpj.startswith(CNPJ_AMAZON))
+
+
 async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date, conhecidas=()) -> list[dict]:
     """Notas de devolução de venda do período. Janelas longas dão timeout no Olist: usar até 10 dias."""
     achadas, pular = [], 0
@@ -497,7 +526,7 @@ async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date, conhecid
         r = await olist_sem_pressa("/notas", {"tipo": "E", "dataInicial": inicio.isoformat(), "dataFinal": fim.isoformat(), "limit": 40, "offset": pular})
         itens = r.get("itens") or []
         achadas += [{"id": n["id"], "numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""),
-                     "emitida_em": n.get("dataEmissao") or None, "valor": n.get("valor") or 0}
+                     "emitida_em": n.get("dataEmissao") or None, "valor": n.get("valor") or 0, "de_cliente": devolucao_de_cliente(n)}
                     for n in itens if (n.get("origem") or {}).get("tipo") == "devolucao" or n["id"] in conhecidas]
         pular += 40
         if len(itens) < 40:
@@ -545,7 +574,9 @@ def montar_devolucao(v: dict, faltando: list[dict]) -> dict:
         itens.append({"codigo": chave[0], "nome": chave[1], "ncm": i.get("ncm") or "", "quantidade": vendida - tirar,
                       "valor_unitario": float(i.get("valorUnitario") or 0), "total": round((vendida - tirar) * float(i.get("valorUnitario") or 0), 2),
                       "cfop": {"6": "2202", "5": "1202"}.get(cfop[:1], "")})
-        if not itens[-1]["cfop"]:
+        if cfop[1:] in ("105", "106"):
+            impede.append("Esta venda saiu do armazém do canal (FBA Classic ou Full). A nota de devolução dela não é feita por aqui.")
+        elif not itens[-1]["cfop"] or cfop[1:2] == "9":
             impede.append(f"A venda saiu com CFOP {cfop or 'vazio'}. Faça esta nota pelo Olist.")
         elif cfop[:1] == "5":
             avisos.append("Venda dentro de Santa Catarina: o CFOP seria 1202. Confirme com o contador, porque não achei nota de devolução desse tipo já emitida.")

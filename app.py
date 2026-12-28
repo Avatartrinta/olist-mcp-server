@@ -45,6 +45,7 @@ CODIGO_INICIAL = os.environ.get("CODIGO_INICIAL", "")
 COOKIE_SEGURO = os.environ.get("COOKIE_SEGURO", "1") != "0"
 SINCRONIZAR = os.environ.get("SINCRONIZAR", "1") != "0"
 DIAS_HISTORICO = int(os.environ.get("DIAS_HISTORICO", "60"))
+PAUSA_OLIST = float(os.environ.get("PAUSA_OLIST", "1.5"))
 INTERVALO = int(os.environ.get("INTERVALO_SEGUNDOS", "900"))
 MAX_MIDIA = 150 * 1024 * 1024
 COOKIE = "devolucoes"
@@ -122,9 +123,10 @@ CREATE TABLE IF NOT EXISTS notas_devolucao (
 CREATE TABLE IF NOT EXISTS emissoes (
   devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   estado text NOT NULL, nota_id bigint, detalhe text NOT NULL DEFAULT '', em timestamptz NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS reembolsos_amazon (
-  pedido text NOT NULL, em timestamptz NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
-  itens jsonb NOT NULL, tentado_em timestamptz, PRIMARY KEY (pedido, em));
+CREATE TABLE IF NOT EXISTS reembolsos_amazon_canal (
+  pedido text NOT NULL, em timestamptz NOT NULL, canal text NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
+  itens jsonb NOT NULL, PRIMARY KEY (pedido, em, canal));
+DROP TABLE IF EXISTS reembolsos_amazon;
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -301,11 +303,15 @@ async def sincronizar_olist() -> int:
     """Notas de devolução já emitidas no Olist, ligadas ao pedido da venda que elas referenciam."""
     hoje = datetime.datetime.now(BRT).date()
     tem = {r["id"] for r in await sql("SELECT id FROM notas_devolucao")}
-    completo = await sql("SELECT 1 FROM sincronizacao WHERE canal='notas de devolução'", um=True)
-    n = 0
+    completo = await sql("SELECT 1 FROM sincronizacao WHERE canal='notas de devolução de cliente'", um=True)
+    n, fora = 0, 0
     for dias in range(0, 20 if completo else DIAS_HISTORICO, 10):
         fim = hoje - datetime.timedelta(days=dias)
         for x in await canais.notas_de_devolucao(fim - datetime.timedelta(days=9), fim, tem):
+            if not x["de_cliente"]:  # nota de estoque ou armazenagem (FBA, Full): não é devolução
+                fora += 1
+                await sql("DELETE FROM notas_devolucao n WHERE id=%s AND NOT EXISTS (SELECT 1 FROM emissoes e WHERE e.nota_id=n.id)", (x["id"],))
+                continue
             n += 1
             if x["id"] in tem:
                 await sql("UPDATE notas_devolucao SET numero=%s, situacao=%s, valor=%s WHERE id=%s", (x["numero"], x["situacao"], x["valor"], x["id"]))
@@ -313,14 +319,20 @@ async def sincronizar_olist() -> int:
             chave, pedido = await canais.venda_da_devolucao(x["id"])
             await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
                       "ON CONFLICT (id) DO NOTHING", (x["id"], x["numero"], x["situacao"], x["emitida_em"], x["valor"], chave, pedido))
+    guardadas = await sql("SELECT count(*) AS n FROM notas_devolucao", um=True)
+    log(f"notas de devolução: {n} de cliente, {fora} de estoque ou armazenagem ignoradas, {guardadas['n']} guardadas")
     # nota do app que a Sefaz rejeitou depois, ou que foi cancelada no Olist: volta a aceitar nova tentativa
     await sql("UPDATE emissoes e SET estado='conferir', detalhe='A Sefaz rejeitou a nota ' || n.numero || '. Veja o motivo no Olist.' "
               "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='5'")
     await sql("UPDATE emissoes e SET estado='erro', nota_id=NULL, detalhe='A nota ' || n.numero || ' foi cancelada no Olist.' "
               "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='3'")
     # só depois de ler o histórico inteiro sem erro as próximas leituras olham apenas os últimos dias
-    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES ('notas de devolução', now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()")
+    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES ('notas de devolução de cliente', now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()")
     return n
+
+
+# linha em que ninguém mexeu
+SEM_USO = "".join(f"AND NOT EXISTS (SELECT 1 FROM {t} t WHERE t.devolucao_id=d.id) " for t in ("conferencias", "midias", "resultados", "emissoes", "eventos"))
 
 
 async def lido_ate(nome: str) -> datetime.datetime | None:
@@ -346,25 +358,27 @@ async def sincronizar_amazon() -> int:
             log(nome, e)
             falha = e
     agora = datetime.datetime.now(UTC)
-    antes = await lido_ate("Amazon: reembolsos")
+    antes = await lido_ate("Amazon: reembolsos por canal")
     # relê uma semana: a Amazon pode demorar dias para lançar
     desde = max(agora - datetime.timedelta(days=DIAS_HISTORICO), antes - datetime.timedelta(days=7)) if antes else agora - datetime.timedelta(days=DIAS_HISTORICO)
-    for (pedido, em), x in (await canais.reembolsos_amazon(desde)).items():
+    for (pedido, em, canal), x in (await canais.reembolsos_amazon(desde)).items():
         if x["valor"] > 0:
-            await sql("INSERT INTO reembolsos_amazon (pedido, em, valor, debito, itens) VALUES (%s,%s,%s,%s,%s) "
-                      "ON CONFLICT (pedido, em) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens",
-                      (pedido, em, x["valor"], x["debito"], Jsonb(x["itens"])))
+            await sql("INSERT INTO reembolsos_amazon_canal (pedido, em, canal, valor, debito, itens) VALUES (%s,%s,%s,%s,%s,%s) "
+                      "ON CONFLICT (pedido, em, canal) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens",
+                      (pedido, em, canal, x["valor"], x["debito"], Jsonb(x["itens"])))
             n += 1
-    await marcar_lido("Amazon: reembolsos", agora)
+    if not antes:  # a primeira leitura guardava a primeira nota do pedido, que podia ser de outro canal: refaz essas linhas
+        await sql("DELETE FROM devolucoes d WHERE d.canal LIKE 'Amazon%%' AND NOT d.manual AND d.etapa='reembolsada' AND d.nota->>'canal' <> d.canal " + SEM_USO)
+    await marcar_lido("Amazon: reembolsos por canal", agora)
     await criar_reembolsadas()
     await aplicar_reembolsos()
     log("amazon por canal:", ", ".join(f"{x['canal']}={x['n']} ({x['r']} com reembolso, R$ {x['v']})" for x in await sql(
         "SELECT canal, count(*) AS n, count(*) FILTER (WHERE reembolso > 0) AS r, sum(reembolso) AS v FROM devolucoes WHERE canal LIKE 'Amazon%%' GROUP BY 1 ORDER BY 1")))
     log("amazon, pedidos de 22/11 a 20/12:", ", ".join(f"{x['canal']}={x['n']}" for x in await sql(
-        "SELECT d.canal, count(DISTINCT a.pedido) AS n FROM reembolsos_amazon a JOIN devolucoes d ON d.pedido=a.pedido AND d.canal LIKE 'Amazon%%' "
+        "SELECT d.canal, count(DISTINCT a.pedido) AS n FROM reembolsos_amazon_canal a JOIN devolucoes d ON d.pedido=a.pedido AND d.canal=a.canal "
         "WHERE a.em >= '2026-11-22 00:00-03' AND a.em < '2026-12-21 00:00-03' GROUP BY 1 ORDER BY 1")))
     log("amazon por dia:", ", ".join(f"{x['dia']}={x['n']} (R$ {x['v']})" for x in await sql(
-        "SELECT (em AT TIME ZONE 'UTC')::date AS dia, count(*) AS n, sum(valor) AS v FROM reembolsos_amazon WHERE em > now() - interval '5 days' GROUP BY 1 ORDER BY 1")))
+        "SELECT (em AT TIME ZONE 'UTC')::date AS dia, count(*) AS n, sum(valor) AS v FROM reembolsos_amazon_canal WHERE em > now() - interval '5 days' GROUP BY 1 ORDER BY 1")))
     if falha:
         raise falha
     return n
@@ -420,39 +434,50 @@ async def proprio_amazon(linhas: list[dict]) -> int:
     return n
 
 
+# a devolução que recebe o reembolso: a do mesmo canal ou, se o pacote foi bipado com outro nome de canal, a única do pedido
+DONA_DO_REEMBOLSO = ("(SELECT i.id FROM devolucoes i WHERE i.pedido=a.pedido AND i.canal LIKE 'Amazon%%' AND (i.canal=a.canal OR i.manual) "
+                     "ORDER BY i.canal=a.canal DESC, i.id LIMIT 1)")
+
+
 async def criar_reembolsadas() -> None:
-    """Reembolso de pedido que ainda não está na base: acha a venda no Olist, que diz se é Onsite, Classic ou envio próprio."""
+    """Reembolso de pedido que ainda não está na base: cria a linha no canal que o extrato indica, com as peças da nota de venda."""
     if not canais.olist.configurado:
         return
-    for x in await sql("SELECT pedido, min(em) AS em, sum(valor) AS valor FROM reembolsos_amazon a WHERE NOT EXISTS "
-                       "(SELECT 1 FROM devolucoes d WHERE d.pedido=a.pedido AND d.canal LIKE 'Amazon%%') GROUP BY pedido "
-                       "HAVING coalesce(max(tentado_em), '-infinity') < now() - interval '1 day' ORDER BY 2 DESC"):
-        await asyncio.sleep(1.5)  # devagar, para não tomar a vez de quem está bipando
+    diferem = 0
+    for x in await sql("SELECT a.pedido, a.canal, min(a.em) AS em, sum(a.valor) AS valor FROM reembolsos_amazon_canal a "
+                       f"WHERE {DONA_DO_REEMBOLSO} IS NULL GROUP BY 1, 2 ORDER BY 3 DESC"):
+        await asyncio.sleep(PAUSA_OLIST)  # devagar, para não tomar a vez de quem está bipando
         try:
-            nota = await canais.nota_de_venda(x["pedido"])
+            nota = await canais.nota_de_venda(x["pedido"], x["canal"], float(x["valor"]))
         except CanalErro as e:
             log("amazon, venda no olist", e)
             if str(e) == "erro 429":
                 await asyncio.sleep(30)
             continue
-        if not nota:
-            await sql("UPDATE reembolsos_amazon SET tentado_em=now() WHERE pedido=%s", (x["pedido"],))
-        canal = (nota or {}).get("canal") or "Amazon"
+        if nota and nota["canal"] != x["canal"]:
+            diferem += 1
+            log("amazon, canal diferente:", "extrato", x["canal"], "olist", nota["canal"])
         await sql("INSERT INTO devolucoes (canal, chave, pedido, codigos, motivo, etapa, valor, prazo, criada_em, canal_em, itens, nota, completa) "
                   "VALUES (%s,%s,%s,%s,'Motivo não veio do canal',%s,%s,%s,%s,%s,%s,%s,true) ON CONFLICT (canal, chave) DO NOTHING",
-                  (canal, f"pedido-{x['pedido']}", x["pedido"], [x["pedido"]], "armazem" if canal == AMAZON_CLASSIC else "reembolsada", x["valor"],
-                   x["em"] + datetime.timedelta(days=7) if canal == AMAZON_PROPRIO else None, x["em"], x["em"],
+                  (x["canal"], f"pedido-{x['pedido']}", x["pedido"], [x["pedido"]], "armazem" if x["canal"] == AMAZON_CLASSIC else "reembolsada", x["valor"],
+                   x["em"] + datetime.timedelta(days=7) if x["canal"] == AMAZON_PROPRIO else None, x["em"], x["em"],
                    Jsonb([{"nome": p["nome"], "sku": p["codigo"], "quantidade": p["quantidade"], "imagem": None} for p in (nota or {}).get("pecas") or []]),
                    Jsonb(nota) if nota else None))
+    if diferem:
+        log("amazon, canais diferentes entre extrato e olist:", diferem)
 
 
 async def aplicar_reembolsos() -> None:
-    """Põe o reembolso na devolução do pedido. Se houver mais de uma linha do mesmo pedido, só na primeira, para não somar duas vezes."""
+    """Põe em cada devolução o reembolso do pedido naquele canal."""
     await sql("UPDATE devolucoes d SET reembolso=s.valor, reembolso_em=s.em, decidida_em=s.em, caso='encerrado', decisao='comprador', pago_por='pliar', "
-              "valor=CASE WHEN d.valor=0 THEN s.valor ELSE d.valor END FROM (SELECT a.pedido, sum(a.valor) AS valor, max(a.em) AS em, "
-              "(SELECT min(i.id) FROM devolucoes i WHERE i.pedido=a.pedido AND i.canal LIKE 'Amazon%%') AS id FROM reembolsos_amazon a GROUP BY a.pedido) s WHERE d.id=s.id")
+              "valor=CASE WHEN d.valor=0 THEN s.valor ELSE d.valor END FROM (SELECT x.id, sum(x.valor) AS valor, max(x.em) AS em FROM "
+              f"(SELECT a.valor, a.em, {DONA_DO_REEMBOLSO} AS id FROM reembolsos_amazon_canal a) x WHERE x.id IS NOT NULL GROUP BY x.id) s WHERE d.id=s.id")
     await sql("UPDATE devolucoes d SET tipo=CASE WHEN d.etapa <> 'reembolsada' OR EXISTS (SELECT 1 FROM conferencias c WHERE c.devolucao_id=d.id) "
               "THEN 'devolucao' ELSE 'reembolso' END WHERE d.canal LIKE 'Amazon%%'")
+    # sobra da primeira leitura, que classificava o pedido inteiro num canal só; o que alguém tocou fica
+    await sql("DELETE FROM devolucoes d WHERE d.canal LIKE 'Amazon%%' AND NOT d.manual AND d.motivo='Motivo não veio do canal' AND d.rastreio='' AND d.etapa IN ('reembolsada', 'armazem') "
+              "AND NOT EXISTS (SELECT 1 FROM reembolsos_amazon_canal a WHERE a.pedido=d.pedido AND a.canal=d.canal) "
+              + SEM_USO)
 
 
 async def ciclo(cliente: canais.ClienteMCP, funcao, intervalo: int = INTERVALO):
@@ -936,7 +961,7 @@ async def api_detalhe(req: Request):
     await usuario(req)
     d = await achar(req)
     if d["nota"] is None and d["pedido"] and canais.olist.configurado:
-        nota = await canais.talvez(canais.nota_de_venda(d["pedido"]))
+        nota = await canais.talvez(canais.nota_de_venda(d["pedido"], d["canal"] if d["canal"].startswith("Amazon") else ""))
         if nota:
             await sql("UPDATE devolucoes SET nota=%s WHERE id=%s", (Jsonb(nota), d["id"]))
             d["nota"] = nota
