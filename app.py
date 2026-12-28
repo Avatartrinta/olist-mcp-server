@@ -869,7 +869,13 @@ async def chave_do_olist() -> str:
 
 async def conferir_chave():
     with contextlib.suppress(Exception):
-        log("chave v2 do Olist:", await chave_do_olist() or "pronta")
+        log("formato da chave v2:", canais.formato_da_chave())
+        for espera in (20, 60, 0):
+            r = await chave_do_olist()
+            log("chave v2 do Olist:", r or "pronta")
+            if "não respondeu" not in r or not espera:
+                return
+            await asyncio.sleep(espera)
 
 
 async def api_nota(req: Request):

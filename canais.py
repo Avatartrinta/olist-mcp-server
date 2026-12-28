@@ -418,11 +418,14 @@ OLIST_V2_TOKEN = os.environ.get("OLIST_API_V2_TOKEN", "").strip().strip("\"'")
 async def conferir_chave_v2() -> dict:
     """Só leitura: diz se o Olist aceita a chave, de que CNPJ ela é e se a natureza de devolução existe na conta."""
     async def ler(servico: str) -> tuple[dict, str]:
+        r = None
         try:
             async with httpx.AsyncClient(timeout=30) as http:
                 r = await http.post(f"{OLIST_V2_URL}/{servico}.php", data={"token": OLIST_V2_TOKEN, "formato": "json"})
             return r.json()["retorno"], r.text
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            # só o tipo do erro: a mensagem pode trazer o que foi enviado
+            print(f"Olist v2 {servico}: {type(e).__name__}, HTTP {r.status_code if r is not None else 'sem resposta'}", flush=True)
             raise CanalErro("o Olist não respondeu") from None
     conta, _ = await ler("info")
     if conta.get("status") != "OK":
