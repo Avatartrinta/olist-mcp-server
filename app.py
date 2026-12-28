@@ -194,6 +194,11 @@ async def sincronizar_ml() -> int:
     return n
 
 
+async def testar_olist() -> int:
+    """O Olist só é consultado na hora da busca; esta leitura mostra na tela se a ligação caiu."""
+    return len((await canais.olist_get("/notas", {"limit": 1})).get("itens") or [])
+
+
 async def ciclo(cliente: canais.ClienteMCP, funcao):
     """Repete a leitura de um canal; erro fica visível na tela e no log."""
     while True:
@@ -369,8 +374,7 @@ async def api_lista(req: Request):
     sinc = await sql("SELECT canal, ultimo_ok, erro FROM sincronizacao")
     por = {s["canal"]: s for s in sinc}
     canais_ = [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
-                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml)]
-    canais_.append({"canal": "Olist", "ligado": canais.olist.configurado, "ultimo_ok": None, "erro": None})
+                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.olist)]
     return saida({"usuario": {"nome": u["nome"], "admin": u["admin"]}, "contagem": contagem, "canais": canais_,
                   "devolucoes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE {FILTROS[filtro]} ORDER BY {ordem} LIMIT 300")})
 
@@ -626,7 +630,8 @@ async def vida(app):
         await con.execute(ESQUEMA)
     await sql("DELETE FROM sessoes WHERE expira < now()")
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
-               asyncio.create_task(ciclo(canais.ml, sincronizar_ml))] if SINCRONIZAR else []
+               asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
+               asyncio.create_task(ciclo(canais.olist, testar_olist))] if SINCRONIZAR else []
     try:
         yield
     finally:
