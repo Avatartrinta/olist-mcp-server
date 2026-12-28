@@ -84,6 +84,8 @@ function icone(nome) {
   d.setAttribute('d', DESENHOS[nome]); s.append(d);
   return s;
 }
+// cada marketplace com a sua cor, sempre com o nome escrito
+const selo = canal => h('span', { class: 'canal', 'data-c': canal.split(' ')[0] }, canal);
 const logo = () => h('img', { class: 'logo', src: '/static/logo.png', alt: 'PLIAR', width: 76, height: 66 });
 function moldura(aba, ...conteudo) {
   const bt = (id, texto) => h('button', { 'aria-current': aba === id ? 'page' : null, class: id === 'receber' ? 'principal' : null, onclick: () => { location.hash = id; } }, icone(id), h('span', {}, texto));
@@ -91,7 +93,20 @@ function moldura(aba, ...conteudo) {
     h('header', { class: 'topo' }, h('button', { class: 'marca', 'aria-label': 'PLIAR, ir para o painel', onclick: () => { location.hash = 'painel'; } }, logo(), h('span', {}, 'Devoluções')),
       h('div', {}, [['dados', 'Relatório'], ['fotos', 'Fotos'], ['conta', 'Conta']].map(([id, t]) => h('button', { class: 'so-cel', 'aria-label': t, 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, icone(id))))),
     h('nav', { class: 'menu', 'aria-label': 'Menu' }, bt('painel', 'Painel'), bt('chegadas', 'Chegadas'), bt('receber', 'Receber'), bt('lista', 'Devoluções'), bt('casos', 'Reclamações'), bt('dados', 'Relatório'), bt('fotos', 'Fotos'), bt('conta', 'Conta')),
-    h('main', {}, ...conteudo));
+    h('main', {}, faixa(), ...conteudo));
+  // no celular as abas rolam para o lado: mostra a que está marcada
+  document.querySelectorAll('main .abas [aria-pressed=true]').forEach(b => { const a = b.parentNode; if (b.offsetLeft + b.offsetWidth > a.offsetLeft + a.clientWidth) a.scrollLeft = b.offsetLeft - a.offsetLeft - 16; });
+}
+// Faixa vermelha em todas as telas, só quando algo vence hoje.
+function faixa() {
+  const a = estado.alerta;
+  if (!a?.n) return h('div', { id: 'faixa', hidden: true });
+  const onde = a.canais.map(c => c.startsWith('Amazon') ? 'na Amazon' : c === 'Mercado Livre' ? 'no Mercado Livre' : 'em ' + c);
+  return h('button', { id: 'faixa', class: 'faixa', onclick: () => irLista('vence_hoje') }, h('span', {}, `${nDevolucoes(a.n)} ${a.n === 1 ? 'vence' : 'vencem'} hoje. Resolva ${[...new Set(onde)].join(' e ')}.`), h('b', {}, 'Ver'));
+}
+async function lerAlerta() {
+  if (!estado.usuario && location.hash.startsWith('#primeiro=')) return;
+  try { estado.alerta = await api('alerta'); document.getElementById('faixa')?.replaceWith(faixa()); } catch { /* a faixa volta na próxima leitura */ }
 }
 const carregando = () => h('p', { class: 'vazio' }, 'Carregando');
 
@@ -112,9 +127,9 @@ const hojeISO = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Americ
 const etqRegistro = ate => ate < hojeISO() ? h('span', { class: 'etq urgente' }, `Registro no T-REX venceu em ${diaMes(ate)}`)
   : h('span', { class: 'etq' + (new Date(ate) - new Date(hojeISO()) <= 2 * 864e5 ? ' urgente' : '') }, `Registrar no T-REX até ${diaMes(ate)}`);
 function cartao(d, caso) {
-  const it = d.itens[0], foto = it?.imagem;
+  const it = d.itens[0], foto = it?.imagem || d.foto;
   return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
-    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), caso === true || (d.tipo === 'reembolso' && !d.estado) ? etqCaso(d) : d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
+    h('span', { class: 'linha' }, selo(d.canal), caso === true || (d.tipo === 'reembolso' && !d.estado) ? etqCaso(d) : d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
     h('span', { class: 'com-foto' }, foto && h('img', { src: foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }),
       h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
         h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null))),
@@ -142,6 +157,8 @@ const TAREFAS = [
   ['responder', 'Responder no canal', 'O marketplace espera a nossa resposta e tem prazo.', true],
   ['compensar', 'Pedir compensação à Shopee', 'A Shopee reembolsou o comprador e abriu prazo para a Pliar pedir o valor.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
+  ['perdidas', 'Conferir perdidas no transporte', 'O Mercado Livre perdeu o pacote e não vi o pagamento.'],
+  ['contestar', 'Contestar no canal', 'Avaria no transporte ou erro do cliente. Conteste no site do canal com as fotos e anote o resultado.', true],
   ['atrasadas', 'Cobrar as atrasadas', 'Passaram da previsão ou pararam no caminho.'],
   ['registrar', 'Registrar no T-REX', 'FBA Onsite que já chegou. Falta registrar no T-REX (C Return), o site de devoluções da Amazon.', true],
   ['nota', 'Fazer a nota de devolução', 'Produto conferido, sem nota de devolução autorizada no Olist.'],
@@ -150,34 +167,78 @@ const TAREFAS = [
 ];
 const alertaRegistro = k => (k.registrar_vencido > 0 || k.registrar_perto > 0) && h('span', { class: 'forte' }, [
   k.registrar_vencido > 0 && `${k.registrar_vencido} com prazo vencido`, k.registrar_perto > 0 && `${k.registrar_perto} ${k.registrar_perto === 1 ? 'vence' : 'vencem'} em até 2 dias`].filter(Boolean).join(', ') + '.');
+// "?" ao lado do título: abre a explicação ali mesmo, no toque ou no teclado.
+function ajuda(titulo, texto) {
+  const t = h('p', { class: 'ajuda', hidden: true }, texto);
+  const b = h('button', { class: 'duvida', 'aria-label': 'O que é: ' + titulo, 'aria-expanded': 'false', onclick: ev => { ev.stopPropagation(); t.hidden = !t.hidden; b.setAttribute('aria-expanded', String(!t.hidden)); } }, '?');
+  return [b, t];
+}
+const FAIXAS = [['vence_7', 'Até 7 dias'], ['vence_3', 'Até 3 dias'], ['vence_hoje', 'Último dia'], ['vencidas', 'Vencidas']];
+function faixasDePrazo(k, atual, canal = '') {
+  const [b, t] = ajuda('Prazo para resolver', 'Conta o que ainda depende da Pliar: responder no canal, conferir o pacote entregue, pedir compensação à Shopee e registrar no T-REX. O que está a caminho não entra.');
+  return h('section', {}, h('div', { class: 'titulo' }, h('h2', {}, 'Prazo para resolver'), b), t,
+    h('div', { class: 'prazos' }, FAIXAS.map(([id, nome]) => h('button', { class: 'prazo ' + id, 'aria-pressed': atual === undefined ? null : String(atual === id), onclick: () => irLista(id, canal) },
+      h('span', { class: 'forte' }, nome, id === 'vence_hoje' && k[id] > 0 && ' (urgente)'), h('span', {}, nDevolucoes(k[id]))))));
+}
+const chipsDeCanal = (canais, atual, ir) => h('div', { class: 'abas canais-abas', role: 'group', 'aria-label': 'Marketplace' }, ['', ...canais].map(c => h('button', { 'aria-pressed': String(c === atual), onclick: () => ir(c) }, c || 'Todos')));
+function comoFunciona() {
+  if (localStorage.getItem('sem-passos')) return null;
+  const caixa = h('section', { class: 'cartao como' }, h('div', { class: 'linha' }, h('h2', {}, 'Como funciona'), h('button', { class: 'elo', onclick: () => { localStorage.setItem('sem-passos', '1'); caixa.remove(); } }, 'Esconder')),
+    h('ol', {}, [['Leia a etiqueta', 'Com a câmera, uma foto ou digitando. O app acha o pedido e o motivo.'], ['Confira e fotografe', 'Compare com a foto e a variação compradas e marque como o produto chegou.'],
+      ['Faça a nota e feche', 'Confira a nota de devolução, transmita e anote o resultado.']].map(([t, x], i) => h('li', {}, h('b', {}, String(i + 1)), h('span', {}, h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, x))))));
+  return caixa;
+}
+function tabelaDeHoje(linhas) {
+  const cel = (nome, ...x) => h('td', { 'data-nome': nome }, ...x);
+  return h('div', { class: 'rolagem' }, h('table', { class: 'hoje' }, h('thead', {}, h('tr', {}, ['Hora', 'Produto', 'Marketplace', 'NF venda', 'NF devolução', 'Condição', 'O que falta', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'so-leitor' }, 'Abrir'))))),
+    h('tbody', {}, linhas.map(x => h('tr', {}, cel('Hora', hora(x.hora).split(' às ')[1]),
+      cel('Produto', h('span', { class: 'com-foto' }, x.foto && h('img', { src: x.foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'quebra curto' }, x.produto || 'Produto não informado'))),
+      cel('Marketplace', selo(x.canal)), cel('NF venda', x.nota_venda || 'Não achada'), cel('NF devolução', x.nota_devolucao || 'Falta'),
+      cel('Condição', h('span', { class: 'etq' + (x.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[x.estado])), cel('O que falta', x.falta), h('td', {}, h('a', { class: 'elo', href: '#devolucao/' + x.id }, 'Abrir')))))));
+}
 async function telaPainel() {
-  const vez = ++estado.vez;
-  moldura('painel', carregando());
+  const vez = ++estado.vez, canal = estado.canal || '';
+  if (!document.querySelector('.painel-dia')) moldura('painel', carregando());
   let r;
-  try { r = await api('painel?dias=' + estado.dias); } catch (e) { if (vez === estado.vez) moldura('painel', h('p', { class: 'nota urgente' }, e.message)); return; }
+  try { r = await api('painel?' + new URLSearchParams({ dias: estado.dias, canal })); } catch (e) { if (vez === estado.vez) moldura('painel', h('p', { class: 'nota urgente' }, e.message)); return; }
   if (vez !== estado.vez) return;
   estado.usuario = r.usuario;
-  const n = r.numeros, k = r.contagem, abertas = TAREFAS.filter(([id]) => k[id]), emDia = TAREFAS.filter(([id]) => !k[id]);
+  const n = r.numeros, k = { ...r.contagem, perdidas: r.perdidas.n }, x = r.extra, abertas = TAREFAS.filter(([id]) => k[id]), emDia = TAREFAS.filter(([id]) => !k[id]);
   const numero = (valor, rotulo, ajuda) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, valor), h('span', { class: 'forte' }, rotulo), h('span', { class: 'suave' }, ajuda));
+  const quadro = (titulo, valor, texto, explica, ir, alerta) => {
+    const [b, t] = ajuda(titulo, explica);
+    return h('div', { class: 'cartao quadro' + (alerta ? ' alerta' : '') }, h('div', { class: 'titulo' }, h('h3', {}, titulo), b), h('strong', {}, String(valor)), h('p', { class: 'suave' }, texto), t, h('button', { class: 'elo', onclick: ir }, 'Ver lista'));
+  };
+  const espera = x.sem_nota_desde ? dias(x.sem_nota_desde) : 0;
+  const alvo = id => id === 'atrasadas' ? (location.hash = 'chegadas') : id === 'perdidas' ? (location.hash = 'casos/perdidas') : irLista(id, canal);
   moldura('painel', ...avisosDosCanais(r.canais),
-    h('div', { class: 'cabeca' }, h('div', {}, h('h1', {}, `Olá, ${r.usuario.nome}`), h('p', { class: 'suave' }, abertas.length ? 'Comece pela primeira tarefa da lista.' : 'Tudo em dia por aqui.')),
+    h('div', { class: 'cabeca painel-dia' }, h('div', {}, h('h1', {}, 'Painel do dia'), h('p', { class: 'suave' }, `Olá, ${r.usuario.nome}. `, abertas.length ? 'Comece pelos prazos e depois pela primeira tarefa da lista.' : 'Tudo em dia por aqui.')),
       h('button', { class: 'botao cheio grande', onclick: () => { location.hash = 'receber'; } }, icone('receber'), 'Receber devolução')),
+    chipsDeCanal(r.por_canal.map(c => c.canal), canal, c => { estado.canal = c; telaPainel(); }),
+    faixasDePrazo(k, undefined, canal),
+    h('div', { class: 'quadros' },
+      quadro('Chegaram hoje', k.chegaram_hoje, 'Pacotes lidos e conferidos hoje.', 'Tudo o que alguém bipou e conferiu desde a meia-noite.', () => irLista('chegaram_hoje', canal)),
+      quadro('Falta conferir', k.conferir, x.sem_bipe ? `${x.sem_bipe} ${x.sem_bipe === 1 ? 'entregue' : 'entregues'} desde 27/12 sem bipe.` : 'Nenhuma entrega nova sem bipe.', 'O canal diz que o pacote já está na Pliar e ninguém conferiu no app. Se não estiver na bancada, procure e fale com a transportadora.', () => irLista('conferir', canal)),
+      quadro('Falta a nota de devolução', k.sem_nota, k.sem_nota ? `${reais(x.sem_nota_valor)}. A mais antiga espera ${haDias(espera)}.` : 'Tudo o que chegou tem nota.', 'Voltaram para a Pliar, segundo o canal, e não têm nota de devolução autorizada no Olist. A nota só é feita depois da conferência.', () => irLista('sem_nota', canal), k.sem_nota > 0),
+      quadro('A caminho', k.caminho, k.atrasadas ? `${k.atrasadas} ${k.atrasadas === 1 ? 'atrasada ou parada' : 'atrasadas ou paradas'}.` : 'Nenhuma atrasada.', 'O comprador já pediu a devolução e o pacote ainda não chegou.', () => { location.hash = 'chegadas' + (canal ? '/' + encodeURIComponent(canal) : ''); }),
+      quadro('Com problema no mês', k.problema_mes, k.problema_mes ? `${reais(x.problema_valor)} em produtos.` : 'Nenhuma até agora.', 'Conferidas neste mês em que o produto veio errado, incompleto, avariado, usado ou o pacote veio vazio.', () => irLista('problema_mes', canal))),
+    comoFunciona(),
+    h('section', {}, h('h2', {}, `Chegaram hoje (${k.chegaram_hoje})`), r.hoje.length ? [tabelaDeHoje(r.hoje), k.chegaram_hoje > r.hoje.length && h('button', { class: 'botao', style: 'margin-top:.7rem', onclick: () => irLista('chegaram_hoje', canal) }, 'Ver todas')] : h('p', { class: 'cartao suave' }, 'Nenhum pacote conferido hoje ainda. Assim que alguém ler uma etiqueta e concluir a conferência, ele aparece aqui.')),
     h('section', {}, h('h2', {}, 'O que fazer agora'),
-      h('ol', { class: 'tarefas' }, abertas.map(([id, titulo, ajuda, urgente]) => h('li', {}, h('button', { class: 'tarefa' + (urgente ? ' urgente' : ''), onclick: () => id === 'atrasadas' ? (location.hash = 'chegadas') : irLista(id) },
-        h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, ajuda), id === 'registrar' && alertaRegistro(k)), icone('seta'))))),
-      emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('t-rex', 'T-REX')).join(', ') + '.'),
-      k.vencidas > 0 && h('p', { class: 'suave' }, `${nDevolucoes(k.vencidas)} já com prazo vencido, sem conferência no app. `, h('button', { class: 'elo', onclick: () => irLista('vencidas') }, 'Ver lista'))),
-    r.urgentes.length > 0 && h('section', {}, h('h2', {}, 'Prazos mais próximos'), h('ul', { class: 'lista' }, r.urgentes.map(d => cartao(d)))),
-    h('div', { class: 'cabeca' }, h('h2', {}, 'Números do período'), h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(d =>
+      h('ol', { class: 'tarefas' }, abertas.map(([id, titulo, ajuda, urgente]) => h('li', {}, h('button', { class: 'tarefa' + (urgente ? ' urgente' : ''), onclick: () => alvo(id) },
+        h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, id === 'perdidas' ? `${reais(r.perdidas.valor)} em vendas. ${ajuda}` : ajuda), id === 'registrar' && alertaRegistro(k)), icone('seta'))))),
+      emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('t-rex', 'T-REX').replace('shopee', 'Shopee')).join(', ') + '.')),
+    h('div', { class: 'cabeca' }, h('h2', {}, 'Resumo do período'), h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(d =>
       h('button', { 'aria-pressed': String(estado.dias === d), onclick: () => { estado.dias = d; telaPainel(); } }, `${d} dias`)))),
-    h('div', { class: 'numeros' }, numero(String(n.total), 'Devoluções abertas', 'Pelos compradores, em todos os canais'), numero(reais(n.valor), 'Valor devolvido', 'Soma das devoluções do período'),
-      numero(`${n.conferidas} de ${n.total}`, 'Conferidas no app', n.com_problema ? `${n.com_problema} com problema no produto` : 'Nenhuma com problema até agora'), numero(reais(n.recuperado), 'Recuperado', 'Contestações e reembolsos registrados')),
-    h('section', {}, h('h2', {}, 'Por marketplace'), h('p', { class: 'suave' }, 'Toque em um canal para ver as devoluções dele. Na Amazon, a conta inclui reembolsos em que o pacote ainda não foi confirmado.'),
-      h('ul', { class: 'canais' }, r.por_canal.map(c => h('li', {}, h('button', { class: 'cartao canal-cartao', onclick: () => irLista('todas', c.canal) },
-        h('span', { class: 'linha' }, h('span', { class: 'canal' }, c.canal), icone('seta')), h('strong', {}, nDevolucoes(c.total)), h('span', { class: 'suave' }, reais(c.valor)),
-        h('span', { class: 'mini' }, [['responder', 'para responder'], ['conferir', 'para conferir'], ['caminho', 'a caminho']].filter(([x]) => c[x]).map(([x, t]) => h('span', { class: 'etq' + (x === 'responder' ? ' urgente' : '') }, `${c[x]} ${t}`)))))))),
+    h('div', { class: 'numeros' }, numero(String(n.total), 'Devoluções abertas', canal ? `Pelos compradores, em ${canal}` : 'Pelos compradores, em todos os canais'), numero(reais(n.valor), 'Valor devolvido', 'Soma das devoluções do período'),
+      numero(n.conferidas ? `${Math.round(100 * n.para_venda / n.conferidas)}%` : 'Sem dados', 'Voltou para venda', n.conferidas ? `${n.para_venda} de ${n.conferidas} conferidas no app` : 'Aparece depois das primeiras conferências'), numero(reais(n.recuperado), 'Recuperado', 'Contestações e reembolsos registrados'),
+      h('a', { class: 'cartao numero-grande', href: '#dados/erros' }, h('strong', {}, reais(r.erros.total)), h('span', { class: 'forte' }, 'Custo dos nossos erros'), h('span', { class: 'suave' }, !r.erros.n ? 'Aparece quando alguém marcar erro da PLIAR' : `${r.erros.n} ${r.erros.n === 1 ? 'erro' : 'erros'} da PLIAR${r.erros.incompletas ? `, ${r.erros.incompletas} com a conta incompleta` : ''}`))),
     h('div', { class: 'duas iguais' }, h('section', { class: 'cartao' }, h('h2', {}, 'Por que devolvem'), r.motivos.length ? barras(r.motivos) : h('p', { class: 'suave' }, 'Sem devoluções no período.')),
-      h('section', { class: 'cartao' }, h('h2', {}, 'O que mais volta'), r.produtos.length ? barras(r.produtos) : h('p', { class: 'suave' }, 'Sem devoluções no período.'))));
+      h('section', { class: 'cartao' }, h('div', { class: 'linha' }, h('h2', {}, 'O que mais volta'), h('a', { class: 'elo', href: '#dados/produtos' }, 'Ver a taxa por produto')), r.produtos.length ? barras(r.produtos) : h('p', { class: 'suave' }, 'Sem devoluções no período.'))),
+    !canal && h('section', { style: 'margin-top:1.8rem' }, h('h2', {}, 'Por marketplace'), h('p', { class: 'suave' }, 'Toque em um canal para ver as devoluções dele. Na Amazon, a conta inclui reembolsos em que o pacote ainda não foi confirmado.'),
+      h('ul', { class: 'canais' }, r.por_canal.map(c => h('li', {}, h('button', { class: 'cartao canal-cartao', onclick: () => irLista('todas', c.canal) },
+        h('span', { class: 'linha' }, selo(c.canal), icone('seta')), h('strong', {}, nDevolucoes(c.total)), h('span', { class: 'suave' }, reais(c.valor)),
+        h('span', { class: 'mini' }, [['responder', 'para responder'], ['conferir', 'para conferir'], ['caminho', 'a caminho']].filter(([x]) => c[x]).map(([x, t]) => h('span', { class: 'etq' + (x === 'responder' ? ' urgente' : '') }, `${c[x]} ${t}`)))))))));
 }
 
 // ---------- chegadas ----------
@@ -198,7 +259,7 @@ function chegada(d) {
         : d.grupo === 'atrasadas' ? h('span', { class: 'etq urgente' }, d.movimento_em ? `Parada ${haDias(dias(d.movimento_em))}` : `Postada ${haDias(dias(d.postada_em))}`)
           : h('span', { class: 'etq' }, d.previsao ? `Chega até ${data(d.previsao)}` : 'Sem previsão');
   return h('li', { class: 'cartao chegada' }, h('button', { class: 'abrir', onclick: () => { location.hash = 'devolucao/' + d.id; } },
-    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), etq),
+    h('span', { class: 'linha' }, selo(d.canal), etq),
     h('span', { class: 'com-foto' }, it?.imagem && h('img', { src: it.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'texto' },
       h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado'), h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`))),
     d.etapa === 'caminho' && d.movimento && h('span', { class: 'suave quebra' }, `${data(d.movimento_em)}: ${d.movimento}`)),
@@ -225,9 +286,9 @@ async function telaChegadas(canal) {
 }
 
 // ---------- lista ----------
-const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['sem_nota', 'Chegaram sem nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
-const VAZIO = { sem_nota: 'Tudo o que chegou tem nota de devolução.', compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { sem_nota: 'O canal diz que voltaram para a Pliar, conferidas ou não, e não há nota de devolução autorizada no Olist. Confirme que o pacote chegou antes de fazer a nota.', compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Baixe a planilha, registre no T-REX (C Return) e marque aqui. Passe pelo menos uma vez por semana, sempre no mesmo dia.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const ABAS = [['vence_hoje', 'Último dia'], ['vence_3', 'Até 3 dias'], ['vence_7', 'Até 7 dias'], ['contestar', 'Contestar'], ['erros', 'Erros da PLIAR'], ['chegaram_hoje', 'Chegaram hoje'], ['problema_mes', 'Com problema no mês'], ['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['sem_nota', 'Chegaram sem nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
+const VAZIO = { vence_hoje: 'Nada vence hoje.', vence_3: 'Nada vence nos próximos 3 dias.', vence_7: 'Nada vence entre 4 e 7 dias.', contestar: 'Nada para contestar agora.', erros: 'Nenhuma marcada como erro da PLIAR.', chegaram_hoje: 'Nenhum pacote conferido hoje ainda.', problema_mes: 'Nenhuma com problema neste mês.', sem_nota: 'Tudo o que chegou tem nota de devolução.', compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
+const EXPLICA = { vence_hoje: 'O prazo acaba hoje. Resolva antes de tudo.', vence_3: 'O prazo acaba nos próximos 3 dias.', vence_7: 'O prazo acaba entre 4 e 7 dias.', contestar: 'Avaria no transporte ou erro do cliente. O app não envia nada: conteste no site do canal e anote o resultado aqui.', erros: 'Marcadas como erro da PLIAR. O custo está em Relatório, Nossos erros.', chegaram_hoje: 'Conferidas hoje, da mais nova para a mais antiga.', problema_mes: 'Conferidas neste mês em que o produto não veio perfeito.', sem_nota: 'O canal diz que voltaram para a Pliar, conferidas ou não, e não há nota de devolução autorizada no Olist. Confirme que o pacote chegou antes de fazer a nota.', compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Baixe a planilha, registre no T-REX (C Return) e marque aqui. Passe pelo menos uma vez por semana, sempre no mesmo dia.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal ou de registrar no T-REX. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 // uma passada: baixar a planilha, preencher o T-REX e marcar tudo de uma vez
 function passarTrex(lista) {
   const prontas = lista.filter(d => d.estado).map(d => d.id), n = prontas.length;
@@ -258,9 +319,10 @@ async function telaLista(filtro, canal) {
       corpo.replaceChildren(...avisosDosCanais(d.canais), ...lendo,
         h('div', { class: 'abas canais-abas', role: 'group', 'aria-label': 'Marketplace' }, [{ canal: '', n: total }, ...d.por_canal].map(c =>
           h('button', { 'aria-pressed': String(canal === c.canal), onclick: () => irLista(filtro, c.canal) }, c.canal || 'Todos os canais', h('span', {}, String(c.n))))),
-        h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
+        faixasDePrazo(d.contagem, filtro, canal),
+        h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => !FAIXAS.some(([f]) => f === k)).filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
           h('button', { 'aria-pressed': String(filtro === k), onclick: () => irLista(k, canal) }, t, h('span', {}, String(d.contagem[k]))))),
-        h('p', { class: 'suave' }, EXPLICA[filtro]), filtro === 'registrar' && d.devolucoes.length > 0 && passarTrex(d.devolucoes),
+        h('p', { class: 'suave' }, EXPLICA[filtro]), filtro === 'registrar' && d.devolucoes.length > 0 ? passarTrex(d.devolucoes) : '',
         d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca nesta situação.' : VAZIO[filtro]));
       corpo.querySelectorAll('.abas').forEach(a => { const b = a.querySelector('[aria-pressed=true]'); if (b) a.scrollLeft = b.offsetLeft - a.offsetLeft - 20; });
     } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
@@ -269,8 +331,8 @@ async function telaLista(filtro, canal) {
 }
 
 // ---------- reclamações e reembolsos ----------
-const visaoCasos = reembolsos => h('div', { class: 'abas', role: 'group', 'aria-label': 'O que ver' }, [['Reclamações', 'casos'], ['Reembolsos', 'casos/reembolsos']].map(([t, onde]) =>
-  h('button', { 'aria-pressed': String(reembolsos === (t === 'Reembolsos')), onclick: () => { location.hash = onde; } }, t)));
+const visao = (rotulo, opcoes, atual) => h('div', { class: 'abas', role: 'group', 'aria-label': rotulo }, opcoes.map(([t, onde]) => h('button', { 'aria-pressed': String(onde === atual), onclick: () => { location.hash = onde; } }, t)));
+const visaoCasos = atual => visao('O que ver', [['Reclamações', 'casos'], ['Reembolsos', 'casos/reembolsos'], ['Perdidas no transporte', 'casos/perdidas']], atual);
 const GRUPOS_CASO = [['responder', 'Precisa da Pliar', 'Responda no site do canal antes do prazo e anote aqui o que foi feito.', 'Nenhuma reclamação esperando a Pliar.'],
   ['analise', 'Em análise pelo canal', 'O canal está decidindo ou não pediu nada à Pliar. O produto não volta.', 'Nenhuma reclamação em análise.'],
   ['encerradas', 'Encerradas', 'Já decididas pelo canal, sem o produto voltar.', 'Nenhuma reclamação encerrada.']];
@@ -284,7 +346,7 @@ async function telaReclamacoes() {
   const vez = ++estado.vez, corpo = h('div', {}, carregando());
   let grupo = '', pedido = 0;
   const q = campoBusca(() => carregar());
-  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reclamações'), h('div', { class: 'procura' }, q)), visaoCasos(false), corpo);
+  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reclamações'), h('div', { class: 'procura' }, q)), visaoCasos('casos'), corpo);
   async function carregar() {
     const este = ++pedido;
     try {
@@ -305,7 +367,7 @@ async function telaReembolsos() {
   let periodo = '30', pagou = '', pagina = 0, pedido = 0;
   const q = campoBusca(() => carregar(true)), mais = h('button', { class: 'botao', style: 'margin:1rem auto;display:none' }, 'Mostrar mais');
   mais.onclick = () => com(mais, 'Carregando', () => { pagina++; return carregar(false); });
-  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reembolsos'), h('div', { class: 'procura' }, q)), visaoCasos(true), corpo, lista, mais);
+  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reembolsos'), h('div', { class: 'procura' }, q)), visaoCasos('casos/reembolsos'), corpo, lista, mais);
   const numero = (valor, rotulo, ajuda) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, reais(valor)), h('span', { class: 'forte' }, rotulo), h('span', { class: 'suave' }, ajuda));
   const abas = (rotulo, opcoes, atual, mudar) => h('div', { class: 'abas', role: 'group', 'aria-label': rotulo }, opcoes.map(([v, t]) => h('button', { 'aria-pressed': String(v === atual), onclick: () => { mudar(v); carregar(true); } }, t)));
   async function carregar(doInicio) {
@@ -327,6 +389,30 @@ async function telaReembolsos() {
     } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
   }
   await carregar(true);
+}
+
+// Vendas que o Mercado Livre perdeu no caminho: o app mostra o que vê no pedido, e a pessoa confere o pagamento.
+let grupoPerdidas = 'conferir';
+async function telaPerdidas(pronto) {
+  const vez = ++estado.vez;
+  if (!pronto) moldura('casos', carregando());
+  let r = pronto;
+  try { r ||= await api('perdidas'); } catch (e) { if (vez === estado.vez) moldura('casos', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const de = s => r.perdidas.filter(p => p.situacao === s), soma = l => l.reduce((t, p) => t + Number(p.valor), 0), lista = de(grupoPerdidas);
+  const linha = p => {
+    const s = h('select', { 'aria-label': 'Situação do pagamento do pedido ' + p.pedido, onchange: async () => { s.disabled = true; try { const x = await api('perdidas', { pedido: p.pedido, situacao: s.value }); avisar('Situação salva.'); telaPerdidas(x); } catch (e) { avisar(e.message); s.value = p.situacao; s.disabled = false; } } },
+      Object.entries(r.situacoes).map(([v, t]) => h('option', { value: v, selected: v === p.situacao }, t)));
+    return h('li', { class: 'cartao perdida' }, h('div', { class: 'linha' }, h('span', { class: 'etq atencao' }, r.tipos[p.tipo]), h('strong', {}, reais(p.valor))),
+      h('div', { class: 'com-foto' }, p.imagem && h('img', { src: p.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, `${p.quantidade}x ${p.nome}`),
+        h('span', { class: 'suave' }, `Vendida em ${data(p.vendida_em)}`), h('span', {}, p.coberta ? 'O pedido diz que o Mercado Livre cobriu o reembolso.' : Number(p.reembolso) > 0 ? `Comprador reembolsado: ${reais(p.reembolso)}. Não vi pagamento à Pliar.` : 'O comprador não foi reembolsado: a venda segue paga.'))),
+      h('div', { class: 'linha rastreio' }, h('a', { class: 'elo', href: `https://www.mercadolivre.com.br/vendas/${p.pedido}/detalhe`, target: '_blank', rel: 'noopener noreferrer' }, 'Abrir a venda ', p.pedido), h('button', { class: 'elo', onclick: () => copiar(p.pedido) }, 'Copiar')), s,
+      p.por && h('span', { class: 'suave' }, `Marcada por ${p.por} em ${hora(p.marcada_em)}`));
+  };
+  moldura('casos', h('h1', {}, 'Perdidas no transporte'), visaoCasos('casos/perdidas'),
+    h('p', { class: 'suave' }, `Vendas dos últimos ${r.dias} dias que o Mercado Livre deu como perdidas, roubadas ou danificadas a caminho do comprador. Abra a venda, veja se o valor foi pago e marque aqui. O app só anota: quem cobra é uma pessoa, no site do Mercado Livre.`),
+    h('div', { class: 'quadros' }, Object.entries(r.situacoes).map(([s, t]) => h('button', { class: 'cartao numero-grande escolha' + (s === 'conferir' && de(s).length ? ' alerta' : ''), 'aria-pressed': String(s === grupoPerdidas), onclick: () => { grupoPerdidas = s; telaPerdidas(r); } }, h('span', { class: 'forte' }, t), h('strong', {}, String(de(s).length)), h('span', { class: 'suave' }, reais(soma(de(s))))))),
+    lista.length ? h('ul', { class: 'lista' }, lista.map(linha)) : h('p', { class: 'vazio' }, r.lida_em ? 'Nenhuma venda nesta situação.' : 'Ainda lendo as vendas do Mercado Livre. Volte em alguns minutos.'));
 }
 
 // ---------- receber ----------
@@ -480,6 +566,58 @@ async function telaDetalhe(id) {
   try { r = await api('devolucoes/' + id); } catch (e) { if (vez === estado.vez) moldura('receber', h('p', { class: 'nota urgente' }, e.message)); return; }
   if (vez === estado.vez) desenharDetalhe(r);
 }
+const CULPA = { transporte: ['Avaria no transporte', 'Vai para a lista de contestar.'], cliente: ['Erro do cliente no pedido de devolução', 'Vai para a lista de contestar.'],
+  pliar: ['Erro da PLIAR', 'Não contesta. O app soma quanto custou.'], ninguem: ['Sem erro, o cliente desistiu', 'Nada a contestar.'], nao_sei: ['Ainda não sei', 'Dá para marcar depois.'] };
+// De quem foi o erro. Só no erro da PLIAR pergunta qual foi.
+function escolhaCulpa(opcoes, causa, aoMudar) {
+  const culpaDe = c => Object.keys(opcoes.culpas).find(k => opcoes.culpas[k].includes(c));
+  let culpa = culpaDe(causa);
+  const qual = h('div', {}), destino = h('p', { class: 'suave', role: 'status' });
+  const pintar = () => {
+    destino.textContent = culpa ? CULPA[culpa][1] : '';
+    qual.replaceChildren(...(culpa === 'pliar' ? [grupo('erro', 'Qual foi o nosso erro', Object.fromEntries(opcoes.culpas.pliar.map(c => [c, opcoes.causas[c]])), causa, v => { causa = v; aoMudar(v); })] : []));
+  };
+  pintar();
+  return h('div', { id: 'culpa' }, grupo('culpa', 'De quem foi o erro', Object.fromEntries(Object.entries(CULPA).map(([k, [t]]) => [k, t])), culpa, v => {
+    culpa = v; causa = v === 'pliar' ? undefined : opcoes.culpas[v][0]; aoMudar(causa); pintar();
+  }), destino, qual);
+}
+// Reclamação em que o produto não volta: a pessoa marca a culpa sem conferência.
+function blocoCulpa(r, resultado) {
+  const d = r.devolucao;
+  let causa = d.causa || undefined;
+  const b = h('button', { class: 'botao cheio', onclick: () => {
+    if (!causa) { avisar('Marque de quem foi o erro.'); return; }
+    com(b, 'Salvando', async () => { desenharDetalhe(await api(`devolucoes/${d.id}/culpa`, { causa }), resultado); avisar('Salvo.'); });
+  } }, 'Salvar');
+  return h('section', { class: 'cartao', id: 'custo' }, h('h2', {}, 'De quem foi o erro?'), escolhaCulpa(r.opcoes, causa, v => { causa = v; }), b, r.custo_erro && h('div', { style: 'margin-top:1.2rem' }, h('h3', {}, 'Quanto custou o nosso erro'), blocoCusto(r, resultado)));
+}
+function blocoCusto(r, resultado) {
+  const d = r.devolucao, x = r.custo_erro, linha = (a, b, forte) => h('tr', {}, h('td', { class: forte && 'forte', style: 'white-space:normal' }, a), h('td', { class: forte && 'forte' }, b));
+  const campos = x.itens.map((i, n) => {
+    const perdidas = h('input', { id: 'perdidas' + n, inputmode: 'numeric', autocomplete: 'off', value: i.perdidas ?? '', placeholder: '0 a ' + i.quantidade });
+    const custo = h('input', { id: 'custo' + n, inputmode: 'decimal', autocomplete: 'off', value: i.custo === null ? '' : i.custo.toFixed(2).replace('.', ','), placeholder: '0,00' });
+    return { i, perdidas, custo, bloco: h('fieldset', { class: 'perda' }, h('legend', { class: 'quebra' }, i.nome), h('div', {}, h('label', { for: 'perdidas' + n }, `Unidades perdidas, de ${i.quantidade}`), perdidas), h('div', {}, h('label', { for: 'custo' + n }, 'Custo de cada uma (R$)'), custo)) };
+  });
+  const b = h('button', { class: 'botao cheio', onclick: () => {
+    const ruim = campos.find(c => c.perdidas.value.trim() && !(/^\d+$/.test(c.perdidas.value.trim()) && Number(c.perdidas.value) <= c.i.quantidade));
+    if (ruim) { avisar(`Unidades perdidas: use um número de 0 a ${ruim.i.quantidade}.`); ruim.perdidas.focus(); return; }
+    com(b, 'Salvando', async () => { desenharDetalhe(await api(`devolucoes/${d.id}/culpa`, { itens: campos.map(c => ({ produto: c.i.produto, perdidas: c.perdidas.value.trim(), custo: c.custo.value })) }), resultado); avisar('Custo salvo.'); });
+  } }, 'Salvar custo');
+  return h('div', {}, h('table', {}, h('tbody', {}, linha('Frete e taxas cobrados pelo canal', x.canal === null ? 'Não informado' : reais(x.canal)), linha('Produto que não volta à venda', x.produto === null ? 'Custo não informado' : reais(x.produto)),
+    x.recuperado > 0 && linha('Recuperado', '− ' + reais(x.recuperado)), linha(x.falta.length ? 'Custo até agora' : 'Custo do erro', reais(x.total), true))),
+  x.falta.length > 0 && h('p', { class: 'nota' }, `A conta ainda não fechou: ${x.falta.join(', ')}.`),
+  h('p', { class: 'suave' }, `${Number(d.reembolso) > 0 ? `O reembolso de ${reais(d.reembolso)} fica fora: é a venda desfeita. ` : ''}Embalagem, mão de obra e o frete de ida no Mercado Livre também não entram.`),
+  campos.map(c => c.bloco), campos.length > 0 && h('p', { class: 'suave' }, 'O custo fica guardado para as próximas vezes deste produto.'), campos.length > 0 && b);
+}
+// Foto grande e variação do que foi vendido, para bater o olho e comparar com o que veio.
+function blocoComprado(d) {
+  const itens = d.comprado?.length ? d.comprado : d.itens;
+  return h('div', { class: 'comprados' }, itens.map(i => h('div', { class: 'comprado' },
+    i.imagem && h('a', { href: i.imagem, target: '_blank', rel: 'noopener noreferrer', 'aria-label': 'Abrir a foto do anúncio' }, h('img', { src: i.imagem, alt: 'Foto do anúncio', referrerpolicy: 'no-referrer' })),
+    h('div', {}, i.variacao && h('div', { class: 'variacao' }, h('span', {}, 'Variação comprada'), h('strong', { class: 'quebra' }, i.variacao)),
+      h('p', { class: 'quebra' }, h('strong', { class: 'qtd' }, `${i.quantidade} un.`), ' ', i.nome), i.sku && h('p', { class: 'suave quebra' }, 'Código ' + i.sku)))));
+}
 function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   const d = r.devolucao, c = r.conferencia;
   const f = { estado: c?.estado, causa: c?.causa, destino: c?.destino, lacre: c?.lacre || '', embalagem: c?.embalagem || '' };
@@ -508,14 +646,16 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   const escolher = (texto, attrs) => h('label', { class: 'botao' }, texto, h('input', { type: 'file', onchange: enviar, 'aria-label': texto, ...attrs }));
   const obs = h('textarea', { id: 'obs', placeholder: pecas.length ? '' : 'Escreva qual é o produto', rows: 3, maxlength: 2000 }); obs.value = c?.observacao || '';
   const blocoCausa = h('div', {}), blocoDestino = h('div', {});
-  const PADRAO = { perfeito: ['comprador', 'venda'], errado: ['separacao', 'venda'], incompleto: ['nao_sei', 'analise'], avariado: ['transporte', 'analise'], trocado: ['comprador', 'analise'], vazio: ['nao_sei', 'nada'] };
+  // produto perfeito com queixa de defeito ou falta: o erro foi do cliente no pedido. Sem queixa, ele só desistiu
+  const PADRAO = { perfeito: [['avariado', 'defeito', 'faltando', 'errado'].includes(d.grupo_motivo) ? 'comprador' : 'desistiu', 'venda'], errado: ['separacao', 'venda'], incompleto: ['nao_sei', 'analise'], avariado: ['transporte', 'analise'], trocado: ['comprador', 'analise'], vazio: ['nao_sei', 'nada'] };
   const pintar = () => {
-    blocoCausa.replaceChildren(grupo('causa', 'Causa real', r.opcoes.causas, f.causa, v => { f.causa = v; }));
+    blocoCausa.replaceChildren(escolhaCulpa(r.opcoes, f.causa, v => { f.causa = v; }));
     blocoDestino.replaceChildren(grupo('destino', 'Destino do produto', r.opcoes.destinos, f.destino, v => { f.destino = v; }));
   };
   pintar();
   salvar.onclick = () => {
     if (!f.estado) { avisar('Marque o estado do produto.'); return; }
+    if (!f.causa) { avisar('Marque qual foi o nosso erro.'); blocoCausa.scrollIntoView({ behavior: 'smooth' }); return; }
     if (f.estado !== 'perfeito' && !fotos.children.length) { avisar('Tire pelo menos uma foto do problema antes de concluir.'); fotos.parentNode.scrollIntoView({ behavior: 'smooth' }); return; }
     com(salvar, 'Salvando', async () => {
       const n = await api(`devolucoes/${d.id}/conferir`, { ...f, observacao: obs.value, faltando: pecas.map((p, i) => ({ codigo: p.codigo, nome: p.nome, quantidade: falta[i] })).filter(p => p.quantidade) });
@@ -562,10 +702,9 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
     h('div', { class: 'duas' },
       h('div', { class: 'pilha' },
         h('section', { class: 'cartao' },
-          h('div', { class: 'linha' }, h('span', { class: 'suave' }, d.canal), prazoEtq(d)),
+          h('div', { class: 'linha' }, selo(d.canal), prazoEtq(d)),
           h('h1', { style: 'margin:.3rem 0' }, d.motivo),
-          d.itens[0] && h('p', { class: 'com-foto' }, d.itens[0].imagem && h('img', { src: d.itens[0].imagem, alt: '', referrerpolicy: 'no-referrer' }),
-            h('span', { class: 'forte quebra' }, `${d.itens[0].quantidade}x ${d.itens[0].nome}`, d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : '')),
+          blocoComprado(d),
           d.texto_comprador && h('p', { class: 'quebra' }, '“' + d.texto_comprador + '”'),
           d.afeta_reputacao && h('p', {}, h('span', { class: 'etq urgente' }, 'Afeta a reputação')),
           d.fotos_comprador.length > 0 && h('div', {}, h('p', { class: 'suave' }, 'Fotos do comprador'), h('div', { class: 'fotos' }, d.fotos_comprador.map(u => h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, h('img', { src: u, alt: 'Foto enviada pelo comprador', loading: 'lazy', referrerpolicy: 'no-referrer' }))))),
@@ -589,7 +728,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
               h('div', { class: 'quebra' }, h('span', { class: 'forte' }, `${p.quantidade}x `), p.nome, p.codigo && h('div', { class: 'suave' }, p.codigo)),
               h('div', { class: 'passo', style: 'flex:none' }, h('button', { 'aria-label': 'Menos uma faltando: ' + p.nome, onclick: () => muda(-1) }, '−'), n, h('button', { 'aria-label': 'Mais uma faltando: ' + p.nome, onclick: () => muda(1) }, '+')));
           })))),
-      semPacote ? resultado : null, talvezFechado(h('section', { class: 'cartao', id: 'conferencia' },
+      semPacote ? h('div', { class: 'pilha' }, blocoCulpa(r, resultado), resultado) : null, talvezFechado(h('section', { class: 'cartao', id: 'conferencia' },
         h('h2', {}, 'Confira e fotografe'), h('p', { class: 'suave' }, 'Mostre a etiqueta, o pacote fechado e o produto. Vídeo sem cortes vale mais na contestação. Se o produto não estiver perfeito, a foto é obrigatória.'),
         fotos, enviando,
         h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
@@ -598,6 +737,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
         d.canal === 'Amazon FBA Onsite' && [grupo('lacre', 'Lacre do produto (o T-REX pergunta)', r.opcoes.lacres, f.lacre, v => { f.lacre = v; }), grupo('embalagem', 'Embalagem do produto (o T-REX pergunta)', r.opcoes.embalagens, f.embalagem, v => { f.embalagem = v; })],
         h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar)))),
     !c && blocoRegistro,
+    !semPacote && r.custo_erro && h('div', { style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'custo' }, h('h2', {}, 'Quanto custou o nosso erro'), blocoCusto(r, resultado))),
     !semPacote && h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
 }
 function notaPreenchida(n, id, resultado) {
@@ -698,8 +838,7 @@ async function telaFotos() {
 }
 
 // ---------- dados ----------
-const visaoRelatorio = lista => h('div', { class: 'abas', role: 'group', 'aria-label': 'Como ver o relatório' }, [['Lista', 'dados'], ['Gráficos', 'dados/graficos']].map(([t, onde]) =>
-  h('button', { 'aria-pressed': String(lista === (t === 'Lista')), onclick: () => { location.hash = onde; } }, t)));
+const visaoRelatorio = atual => visao('Como ver o relatório', [['Lista', 'dados'], ['Gráficos', 'dados/graficos'], ['Taxa por produto', 'dados/produtos'], ['Nossos erros', 'dados/erros'], ['Custo dos produtos', 'dados/custos']], atual);
 async function telaDados() {
   const vez = ++estado.vez;
   moldura('dados', carregando());
@@ -708,9 +847,77 @@ async function telaDados() {
   if (vez !== estado.vez) return;
   const tab = (titulo, linhas, vazio) => h('section', { class: 'cartao' }, h('h2', {}, titulo), linhas.length ? barras(linhas, l => `${l.total} · ${reais(l.valor)}`) : h('p', { class: 'suave' }, vazio));
   moldura('dados',
-    h('div', { class: 'cabeca' }, h('h1', {}, `Relatório: ${nDevolucoes(r.total)} em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.xlsx', download: '' }, 'Baixar tudo em Excel')), visaoRelatorio(false),
+    h('div', { class: 'cabeca' }, h('h1', {}, `Relatório: ${nDevolucoes(r.total)} em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.xlsx', download: '' }, 'Baixar tudo em Excel')), visaoRelatorio('dados/graficos'),
     h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaDados(); } }, `${n} dias`))),
     h('div', { class: 'colunas' }, tab('Por canal', r.canal, 'Sem devoluções no período.'), tab('Por motivo', r.motivo, 'Sem devoluções no período.'), tab('Por causa real', r.causa, 'Aparece depois das primeiras conferências.'), tab('Por produto', r.produto, 'Sem devoluções no período.')));
+}
+
+// Quanto custaram os erros da PLIAR, por tipo e um por um.
+async function telaErros() {
+  const vez = ++estado.vez;
+  moldura('dados', carregando());
+  let r;
+  try { r = await api('erros?dias=' + estado.dias); } catch (e) { if (vez === estado.vez) moldura('dados', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const cel = (nome, ...x) => h('td', { 'data-nome': nome }, ...x), numero = (v, t, a) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, v), h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, a));
+  moldura('dados', h('h1', {}, 'Custo dos nossos erros'), visaoRelatorio('dados/erros'),
+    h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaErros(); } }, `${n} dias`))),
+    h('div', { class: 'numeros' }, numero(reais(r.total), 'Custo total', `${r.erros.length} ${r.erros.length === 1 ? 'devolução' : 'devoluções'} por erro da PLIAR`), numero(reais(r.canal), 'Frete e taxas', 'Cobrados pelo canal'), numero(reais(r.produto), 'Produto perdido', 'Custo do que não volta à venda'), numero(reais(r.recuperado), 'Recuperado', 'Já descontado do total')),
+    r.incompletas > 0 && h('p', { class: 'nota' }, `${r.incompletas} ${r.incompletas === 1 ? 'devolução está' : 'devoluções estão'} com a conta incompleta. O total real pode ser maior. `, h('a', { class: 'elo', href: '#dados/custos' }, 'Informar o custo dos produtos')),
+    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Soma o frete e as taxas que o canal cobrou da PLIAR com o custo do produto que não volta à venda, e desconta o que foi recuperado. Na Shopee, a cobrança vem do extrato do pedido. No Mercado Livre, vem só o frete da devolução. Amazon, TikTok e Shein não informam esse valor aqui. Ficam fora o dinheiro devolvido ao comprador (${reais(r.reembolso)}), porque é a venda desfeita, a embalagem e a mão de obra.`)),
+    r.tipos.length > 0 && h('section', { class: 'cartao', style: 'margin-bottom:1.2rem' }, h('h2', {}, 'Por tipo de erro'), barras(r.tipos.map(t => ({ nome: t.nome, total: t.valor, n: t.total })), t => `${reais(t.total)} · ${t.n}`)),
+    r.erros.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje' }, h('thead', {}, h('tr', {}, ['Produto', 'Marketplace', 'Erro', 'Frete e taxas', 'Produto perdido', 'Custo', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'so-leitor' }, 'Abrir'))))),
+      h('tbody', {}, r.erros.map(x => h('tr', {}, cel('Produto', h('span', { class: 'com-foto' }, x.foto && h('img', { src: x.foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'quebra curto' }, x.produto || 'Produto não informado'))),
+        cel('Marketplace', selo(x.canal)), cel('Erro', x.causa), cel('Frete e taxas', x.cobrado === null ? 'Não informado' : reais(x.cobrado)), cel('Produto perdido', x.perda === null ? 'Custo não informado' : reais(x.perda)),
+        cel('Custo', h('span', { class: 'forte' }, reais(x.total)), x.falta.length > 0 && h('span', { class: 'suave' }, ` até agora: ${x.falta.join(', ')}`)), h('td', {}, h('a', { class: 'elo', href: '#devolucao/' + x.id }, 'Abrir'))))))) : h('p', { class: 'vazio' }, 'Nenhuma devolução marcada como erro da PLIAR neste período. A marca é feita na conferência, em "De quem foi o erro".'));
+}
+
+// Custo de compra, digitado uma vez por produto.
+async function telaCustos() {
+  const vez = ++estado.vez;
+  moldura('dados', carregando());
+  let r;
+  try { r = await api('custos'); } catch (e) { if (vez === estado.vez) moldura('dados', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const sem = r.produtos.filter(p => p.custo === null), com_ = r.produtos.filter(p => p.custo !== null);
+  const linha = p => {
+    const v = h('input', { inputmode: 'decimal', autocomplete: 'off', placeholder: 'Custo não informado', 'aria-label': 'Custo de ' + p.nome, value: p.custo === null ? '' : Number(p.custo).toFixed(2).replace('.', ',') });
+    const nota = h('span', { class: 'suave', role: 'status' }, p.custo !== null ? `${p.origem}${p.por ? ` por ${p.por}` : ''}` : '');
+    v.onchange = async () => { try { await api('custos', { produto: p.produto, custo: v.value }); nota.textContent = v.value.trim() ? 'Salvo' : 'Custo removido'; } catch (e) { nota.textContent = ''; avisar(e.message); } };
+    return h('li', { class: 'cartao custo' }, p.imagem && h('img', { src: p.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }),
+      h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, p.nome), h('span', { class: 'suave quebra' }, `${p.sku || 'Sem código'} · ${p.devolvidas} ${p.devolvidas === 1 ? 'devolvida' : 'devolvidas'}`), p.erros > 0 && p.custo === null && h('span', { class: 'etq atencao' }, 'Tem erro da PLIAR esperando este custo')),
+      h('span', { class: 'valor' }, h('span', {}, 'R$'), v, nota));
+  };
+  moldura('dados', h('h1', {}, 'Custo dos produtos'), visaoRelatorio('dados/custos'),
+    h('p', { class: 'suave' }, 'Quanto a PLIAR paga por unidade. O app usa este valor para calcular quanto custou um erro nosso quando o produto não volta à venda. No kit, informe o custo do kit inteiro. Digite uma vez por produto: ele fica salvo ao sair do campo.'),
+    h('h2', {}, `Sem custo (${sem.length})`), sem.length ? h('ul', { class: 'custos' }, sem.map(linha)) : h('p', { class: 'vazio' }, 'Todos os produtos devolvidos têm custo.'),
+    com_.length > 0 && [h('h2', { style: 'margin-top:1.8rem' }, `Com custo (${com_.length})`), h('ul', { class: 'custos' }, com_.map(linha))]);
+}
+
+let canalTaxa = '';
+async function telaTaxa() {
+  const vez = ++estado.vez;
+  moldura('dados', carregando());
+  let r;
+  try { r = await api('taxa?' + new URLSearchParams({ canal: canalTaxa })); } catch (e) { if (vez === estado.vez) moldura('dados', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const pct = v => v === null ? 'Sem venda no período' : Number(v).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + '%', corpo = h('tbody', {});
+  // com poucas vendas a taxa engana: 1 devolução em 2 vendas dá 50%
+  const poucas = p => p.vendidas < 10, faltam = r.canais.filter(c => !c.vendidas && (!canalTaxa || c.canal === canalTaxa)).map(c => c.canal);
+  let ordem = 'devolvidas';
+  const cel = (nome, ...x) => h('td', { 'data-nome': nome }, ...x);
+  const pintar = () => corpo.replaceChildren(...[...r.produtos].sort((a, b) => ordem === 'devolvidas' ? b.devolvidas - a.devolvidas : poucas(a) - poucas(b) || (b.taxa ?? -1) - (a.taxa ?? -1)).map(p => h('tr', {},
+    cel('Produto', h('span', { class: 'com-foto' }, p.imagem && h('img', { src: p.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'texto' }, h('span', { class: 'quebra curto' }, p.nome), h('span', { class: 'suave quebra' }, `${p.sku} · ${p.canais}`)))),
+    cel('Devolvidas', String(p.devolvidas)), cel('Vendidas', p.vendidas ? String(p.vendidas) : 'Nenhuma'),
+    cel('Taxa', h('span', { class: 'forte' }, pct(p.taxa)), poucas(p) && p.vendidas > 0 && h('span', { class: 'suave' }, ' poucas vendas')), cel('Motivo mais comum', p.motivo || 'Não informado'))));
+  const ordens = h('div', { class: 'abas', role: 'group', 'aria-label': 'Ordem' }, [['devolvidas', 'Mais devolvidas'], ['taxa', 'Maior taxa']].map(([v, t]) => h('button', { 'aria-pressed': String(v === ordem), onclick: ev => { ordem = v; ordens.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === ev.currentTarget))); pintar(); } }, t)));
+  pintar();
+  moldura('dados', h('h1', {}, 'Taxa de devolução por produto'), visaoRelatorio('dados/produtos'), chipsDeCanal(r.canais.map(c => c.canal), canalTaxa, c => { canalTaxa = c; telaTaxa(); }),
+    faltam.length > 0 && h('p', { class: 'nota' }, `Ainda sem as vendas de ${faltam.join(' e ')}. A taxa desses produtos aparece quando a leitura terminar.`),
+    h('div', { class: 'numeros' }, [[String(r.devolvidas), 'Unidades devolvidas', `Últimos ${r.dias} dias`], [r.vendidas ? r.vendidas.toLocaleString('pt-BR') : 'Lendo', 'Unidades vendidas', 'Sem as canceladas antes do envio'], [r.vendidas ? pct(100 * r.devolvidas / r.vendidas) : 'Lendo', 'Taxa geral', 'Devolvidas a cada 100 vendidas']]
+      .map(([v, t, a]) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, v), h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, a)))),
+    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Divide as unidades devolvidas nos últimos ${r.dias} dias pelas vendidas no mesmo período. A devolução pode ser de uma venda mais antiga, então a taxa pode passar de 100%. Na Amazon, conta o reembolso, porque ela não lista as devoluções do Onsite. TikTok e Shein não entram.`)),
+    ordens, r.produtos.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje taxa' }, h('thead', {}, h('tr', {}, ['Produto', 'Devolvidas', 'Vendidas', 'Taxa', 'Motivo mais comum'].map(t => h('th', { scope: 'col' }, t)))), corpo)) : h('p', { class: 'vazio' }, 'Nenhuma devolução no período.'));
 }
 
 // Uma devolução por linha, com os campos da planilha. No computador é tabela; no celular cada linha vira um bloco.
@@ -758,7 +965,7 @@ async function telaRelatorio() {
     } catch (e) { if (vez === estado.vez && este === pedido) total.textContent = e.message; }
   }
   mais.onclick = () => com(mais, 'Carregando', () => { pagina++; return carregar(false); });
-  moldura('dados', h('div', { class: 'cabeca' }, h('h1', {}, 'Relatório de devoluções'), excel), visaoRelatorio(true),
+  moldura('dados', h('div', { class: 'cabeca' }, h('h1', {}, 'Relatório de devoluções'), excel), visaoRelatorio('dados'),
     h('div', { class: 'filtros seis' }, h('div', {}, h('label', { for: 'q' }, 'Buscar'), q),
       escolha('periodo', 'Período', [['7', '7 dias'], ['30', '30 dias'], ['60', '60 dias'], ['90', '90 dias'], ['mes', 'Este mês'], ['passado', 'Mês passado'], ['tudo', 'Todo o período']]),
       canal, escolha('situacao', 'Situação', [['todas', 'Todas'], ...ABAS.filter(([k]) => k !== 'todas')]), motivo,
@@ -793,10 +1000,11 @@ function irPara() {
   if (location.hash.startsWith('#primeiro=')) { telaEntrar(); return; }
   const [t, id, canal] = location.hash.slice(1).split('/');
   scrollTo(0, 0);
+  if (!estado.alertaEm || Date.now() - estado.alertaEm > 6e4) { estado.alertaEm = Date.now(); lerAlerta(); }
   if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
   else if (t === 'fotos') telaFotos();
-  else if (t === 'dados') id === 'graficos' ? telaDados() : telaRelatorio();
-  else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : telaReclamacoes();
+  else if (t === 'dados') id === 'graficos' ? telaDados() : id === 'produtos' ? telaTaxa() : id === 'erros' ? telaErros() : id === 'custos' ? telaCustos() : telaRelatorio();
+  else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : id === 'perdidas' ? telaPerdidas() : telaReclamacoes();
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();
   else if (t === 'chegadas') telaChegadas(decodeURIComponent(id || ''));

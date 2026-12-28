@@ -17,6 +17,7 @@ import re
 import httpx
 
 UTC = datetime.timezone.utc
+BRT = datetime.timezone(datetime.timedelta(hours=-3))
 
 
 class CanalErro(Exception):
@@ -172,6 +173,7 @@ async def amazon_get(caminho: str, params: dict) -> dict:
     return d.get("payload") or d
 
 
+MARKETPLACE_BR = "A2Q3Y263D00KWC"
 AMAZON_PEDIDO = re.compile(r"70\d-\d{7}-\d{7}")
 
 
@@ -180,6 +182,118 @@ async def anuncios_do_pedido(pedido: str) -> list[dict]:
     d = await amazon_get(f"/orders/v0/orders/{pedido}/orderItems", {})
     return [{"asin": i["ASIN"], "sku": i.get("SellerSKU") or "", "nome": i.get("Title") or "", "quantidade": i.get("QuantityOrdered") or 1}
             for i in d.get("OrderItems") or [] if i.get("ASIN")]
+
+
+def foto_ml(url: str | None) -> str | None:
+    """A miniatura vem sem https e pequena: troca pelo endereço seguro, no tamanho de tela."""
+    return re.sub(r"-I\.(jpg|webp)$", r"-O.\1", url.replace("http://", "https://", 1)) if url else None
+
+
+async def foto_do_anuncio(item: str) -> str | None:
+    d = await talvez(ml_get(f"/items/{item}", {"attributes": "id,thumbnail"}))
+    return foto_ml((d or {}).get("thumbnail"))
+
+
+def variacao_ml(item: dict) -> str:
+    return ", ".join(f"{a['name']}: {a['value_name']}" for a in item.get("variation_attributes") or [] if a.get("name") and a.get("value_name"))
+
+
+async def comprado(canal: str, pedido: str) -> list[dict]:
+    """O que foi vendido no pedido, com foto e variação, para comparar com o que chegou. Os dados do comprador são descartados."""
+    if canal == "Mercado Livre":
+        d = await ml_get(f"/orders/{pedido}")
+        return [{"sku": i["item"].get("seller_sku") or "", "nome": i["item"].get("title") or "", "variacao": variacao_ml(i["item"]),
+                 "quantidade": i.get("quantity") or 1, "imagem": await foto_do_anuncio(i["item"]["id"])} for i in d.get("order_items") or []]
+    if canal == "Shopee":
+        d = await shopee_get("/api/v2/order/get_order_detail", {"order_sn_list": pedido, "response_optional_fields": "item_list"})
+        return [{"sku": i.get("model_sku") or i.get("item_sku") or "", "nome": i.get("item_name") or "", "variacao": i.get("model_name") or "",
+                 "quantidade": i.get("model_quantity_purchased") or 1, "imagem": ((i.get("image_info") or {}).get("image_url") or "").removesuffix("_tn") or None}
+                for o in d.get("order_list") or [] for i in o.get("item_list") or []]
+    if canal.startswith("Amazon") and AMAZON_PEDIDO.fullmatch(pedido):
+        return [{"sku": i["sku"], "nome": i["nome"], "variacao": "", "quantidade": i["quantidade"], "imagem": await talvez(foto_amazon(i["asin"]))}
+                for i in await anuncios_do_pedido(pedido)]
+    return []
+
+
+async def foto_amazon(asin: str) -> str | None:
+    d = await amazon_get(f"/catalog/2022-04-01/items/{asin}", {"marketplaceIds": MARKETPLACE_BR, "includedData": "images"})
+    fotos = [i for m in d.get("images") or [] for i in m.get("images") or [] if i.get("variant") == "MAIN" and i.get("link")]
+    return min(fotos, key=lambda i: abs((i.get("width") or 0) - 500))["link"] if fotos else None
+
+
+# ---------- vendas: o denominador da taxa de devolução ----------
+
+def dia_da_venda(v: datetime.datetime) -> datetime.date:
+    return v.astimezone(BRT).date()
+
+
+async def pedidos_ml(filtros: dict) -> list[dict]:
+    """Todos os pedidos do filtro. A resposta traz o apelido do comprador, que não sai daqui."""
+    eu, achados = await ml_get("/users/me", {"attributes": "id"}), []
+    for pagina in range(200):
+        r = await ml_get("/orders/search", {"seller": eu["id"], "sort": "date_asc", "limit": 50, "offset": pagina * 50, **filtros})
+        achados += r.get("results") or []
+        if len(achados) >= (r.get("paging") or {}).get("total", 0) or not r.get("results"):
+            break
+    return achados
+
+
+async def vendas_ml(inicio: datetime.date) -> list[dict]:
+    linhas = []
+    for o in await pedidos_ml({"order.date_created.from": f"{inicio}T00:00:00.000-03:00"}):
+        # a venda devolvida pode virar "cancelada" e continua contando; sai a que nem chegou a ser paga ou foi cancelada antes de ir
+        pago = any(p.get("date_approved") for p in o.get("payments") or [])
+        if not pago or (o.get("cancel_detail") or {}).get("group") in ("buyer", "seller", "internal", "fraud"):
+            continue
+        for i in o.get("order_items") or []:
+            linhas.append({"dia": dia_da_venda(ts(o["date_created"])), "sku": i["item"].get("seller_sku") or "", "nome": i["item"].get("title") or "", "unidades": i.get("quantity") or 1})
+    return linhas
+
+
+async def vendas_shopee(inicio: datetime.date) -> list[dict]:
+    linhas, fim = [], int(datetime.datetime.now(UTC).timestamp())
+    de = int(datetime.datetime.combine(inicio, datetime.time(), BRT).timestamp())
+    while de < fim:
+        ate, cursor, numeros = min(de + 15 * 86400 - 1, fim), "", []
+        for _ in range(300):
+            r = await shopee_get("/api/v2/order/get_order_list", {"time_range_field": "create_time", "time_from": de, "time_to": ate, "page_size": 100, "cursor": cursor})
+            numeros += [o["order_sn"] for o in r.get("order_list") or []]
+            cursor = r.get("next_cursor") or ""
+            if not r.get("more") or not cursor:
+                break
+        for i in range(0, len(numeros), 50):
+            r = await shopee_get("/api/v2/order/get_order_detail", {"order_sn_list": ",".join(numeros[i:i + 50]), "response_optional_fields": "item_list"})
+            for o in r.get("order_list") or []:
+                if o.get("order_status") in ("UNPAID", "CANCELLED", "IN_CANCEL"):
+                    continue
+                linhas += [{"dia": dia_da_venda(ts(o["create_time"])), "sku": x.get("model_sku") or x.get("item_sku") or "", "nome": x.get("item_name") or "",
+                            "unidades": x.get("model_quantity_purchased") or 1} for x in o.get("item_list") or []]
+        de = ate + 1
+    return linhas
+
+
+RELATORIO_VENDAS = "GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL"
+
+
+def vendas_amazon(linhas: list[dict]) -> list[dict]:
+    return [{"dia": dia_da_venda(ts(x["purchase-date"])), "sku": x.get("sku") or "", "nome": x.get("product-name") or "", "unidades": int(x["quantity"])}
+            for x in linhas if x.get("purchase-date") and x.get("order-status") != "Cancelled" and x.get("item-status") != "Cancelled" and (x.get("quantity") or "").isdigit() and int(x["quantity"])]
+
+
+PERDAS = {"lost": "Perdida", "stolen": "Roubada", "damaged": "Danificada"}
+
+
+async def perdidas_ml(inicio: datetime.date) -> list[dict]:
+    """Vendas que o Mercado Livre deu como perdidas, roubadas ou danificadas no caminho até o comprador."""
+    achadas = []
+    for tipo in PERDAS:
+        for o in await pedidos_ml({"shipping.substatus": tipo, "order.date_created.from": f"{inicio}T00:00:00.000-03:00"}):
+            pagamentos, item = o.get("payments") or [], (o.get("order_items") or [{}])[0]
+            achadas.append({"pedido": str(o["id"]), "tipo": tipo, "vendida_em": ts(o["date_created"]), "nome": (item.get("item") or {}).get("title") or "",
+                            "sku": (item.get("item") or {}).get("seller_sku") or "", "quantidade": item.get("quantity") or 1, "anuncio": (item.get("item") or {}).get("id") or "",
+                            "valor": o.get("total_amount") or 0, "reembolso": sum(float(p.get("transaction_amount_refunded") or 0) for p in pagamentos),
+                            "coberta": any(p.get("status_detail") == "bpp_covered" for p in pagamentos)})
+    return achadas
 
 
 async def reembolsos_amazon(desde: datetime.datetime) -> list[dict]:
@@ -432,6 +546,28 @@ def contas_shopee(renda: dict) -> dict:
     return {"debito": round(debito, 2), "compensado": round(max(float(renda.get("seller_lost_compensation") or 0), sum(a for a in ajustes if a > 0)), 2)}
 
 
+async def custo_no_canal(canal: str, pedido: str, chave: str) -> float | None:
+    """Fretes e taxas que o canal cobrou da Pliar numa venda devolvida. None quando o canal não informa por aqui."""
+    if canal == "Shopee" and pedido:
+        renda = (await shopee_get("/api/v2/payment/get_escrow_detail", {"order_sn": pedido})).get("order_income")
+        if not renda or renda.get("escrow_amount_after_adjustment") is None:
+            return None
+        # resultado final do pedido: negativo = o que a Pliar ainda pagou depois de desfazer a venda.
+        # a compensação sai da conta aqui, porque o app a mostra como valor recuperado
+        return round(max(0.0, contas_shopee(renda)["compensado"] - float(renda["escrow_amount_after_adjustment"])), 2)
+    if canal == "Mercado Livre" and chave.isdigit():
+        r = await ml_get(f"/post-purchase/v1/claims/{chave}/charges/return-cost")
+        return None if r.get("amount") is None else round(float(r["amount"]), 2)
+    return None
+
+
+async def custo_no_olist(sku: str) -> float | None:
+    """Custo do produto no cadastro do Olist. Zerado conta como sem custo."""
+    r = await olist_get("/produtos", {"codigo": sku, "limit": 5})
+    precos = next((i.get("precos") or {} for i in r.get("itens") or [] if (i.get("sku") or "").lower() == sku.lower()), {})
+    return float(precos.get("precoCustoMedio") or precos.get("precoCusto") or 0) or None
+
+
 def caso_ml(c: dict, pedido: dict | None = None, retorno: dict | None = None) -> dict:
     """Decisão da reclamação. Quando os dois lados são beneficiados, o Mercado Livre cobre o reembolso (pagamento "bpp_covered")."""
     fim, res = c.get("status") == "closed", c.get("resolution") or {}
@@ -633,9 +769,7 @@ def montar_devolucao(v: dict, faltando: list[dict]) -> dict:
             impede.append("Esta venda saiu do armazém do canal (FBA Classic ou Full). A nota de devolução dela não é feita por aqui.")
         elif not itens[-1]["cfop"] or cfop[1:2] == "9":
             impede.append(f"A venda saiu com CFOP {cfop or 'vazio'}. Faça esta nota pelo Olist.")
-        elif cfop[:1] == "5":
-            avisos.append("Venda dentro de Santa Catarina: o CFOP seria 1202. Confirme com o contador, porque não achei nota de devolução desse tipo já emitida.")
-        elif cfop not in ("6108", "6102"):
+        elif cfop not in ("6108", "6102", "5102"):
             avisos.append(f"A venda saiu com CFOP {cfop or 'vazio'}, fora do padrão. Confirme com o contador.")
     if any(n > 0 for n in falta.values()):
         impede.append("Uma peça marcada como faltando não foi encontrada na nota de venda. Confira as quantidades.")

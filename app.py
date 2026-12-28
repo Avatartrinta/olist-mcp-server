@@ -59,8 +59,15 @@ ESTADOS = {
 }
 CAUSAS = {
     "separacao": "Erro de separação", "embalagem": "Embalagem", "fabricacao": "Fabricação",
-    "anuncio": "Anúncio confuso", "transporte": "Transporte", "comprador": "Comprador", "nao_sei": "Ainda não sei",
+    "anuncio": "Anúncio confuso", "transporte": "Avaria no transporte", "comprador": "Erro do cliente no pedido de devolução",
+    "desistiu": "Sem erro, o cliente desistiu", "nao_sei": "Ainda não sei",
 }
+# de quem foi o erro: transporte e cliente vão para a lista de contestar; os da Pliar entram na conta do custo
+CULPAS = {"transporte": ("transporte",), "cliente": ("comprador",), "pliar": ("separacao", "embalagem", "fabricacao", "anuncio"),
+          "ninguem": ("desistiu",), "nao_sei": ("nao_sei",)}
+NOME_CULPA = {"transporte": "Transporte", "cliente": "Cliente", "pliar": "PLIAR", "ninguem": "Ninguém", "nao_sei": "Ainda não sei"}
+CULPA_DE = {causa: culpa for culpa, causas in CULPAS.items() for causa in causas}
+CULPA_PLIAR = "d.causa IN ('separacao', 'embalagem', 'fabricacao', 'anuncio')"
 ONSITE, AMAZON_PROPRIO, AMAZON_CLASSIC = "Amazon FBA Onsite", "Amazon envio próprio", "Amazon FBA Classic"
 CANAIS_AVULSOS = [ONSITE, AMAZON_PROPRIO, "Shopee", "Mercado Livre", "TikTok Shop", "Shein", "Magalu", "Outro"]
 ETAPAS = {"caminho": "A caminho", "chegou": "Entregue na Pliar", "responder": "Responder no canal", "analise": "Em análise pelo canal",
@@ -105,6 +112,10 @@ ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS tipo text NOT NULL DEFAULT '', A
   ADD COLUMN IF NOT EXISTS reembolso numeric(12,2) NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS reembolso_em timestamptz,
   ADD COLUMN IF NOT EXISTS pago_por text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS compensado numeric(12,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS compensar_ate timestamptz, ADD COLUMN IF NOT EXISTS contas_em timestamptz;
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS causa text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS perdidos jsonb,
+  ADD COLUMN IF NOT EXISTS custo_canal numeric(12,2), ADD COLUMN IF NOT EXISTS custo_em timestamptz;
+CREATE TABLE IF NOT EXISTS custos (
+  produto text PRIMARY KEY, custo numeric(12,2) NOT NULL, origem text NOT NULL, usuario_id int REFERENCES usuarios(id), em timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS devolucoes_codigos ON devolucoes USING gin (codigos);
 CREATE INDEX IF NOT EXISTS devolucoes_pedido ON devolucoes (pedido);
 CREATE TABLE IF NOT EXISTS conferencias (
@@ -119,6 +130,7 @@ CREATE TABLE IF NOT EXISTS midias (
   id uuid PRIMARY KEY, devolucao_id int NOT NULL REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   arquivo text NOT NULL, mime text NOT NULL, tamanho bigint NOT NULL, criada_em timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS midias_devolucao ON midias (devolucao_id);
+UPDATE devolucoes d SET causa=CASE WHEN c.causa='comprador' AND c.estado='perfeito' THEN 'desistiu' ELSE c.causa END FROM conferencias c WHERE c.devolucao_id=d.id AND d.causa='';
 CREATE TABLE IF NOT EXISTS resultados (
   devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   contestacao text NOT NULL, feito text NOT NULL DEFAULT '', recuperado numeric(12,2) NOT NULL DEFAULT 0,
@@ -134,6 +146,13 @@ CREATE TABLE IF NOT EXISTS reembolsos_amazon_canal (
   itens jsonb NOT NULL, PRIMARY KEY (pedido, em, canal));
 DROP TABLE IF EXISTS reembolsos_amazon;
 CREATE TABLE IF NOT EXISTS amazon_vendas (pedido text PRIMARY KEY, classic jsonb NOT NULL, lida_em timestamptz NOT NULL DEFAULT now());
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS comprado jsonb;
+CREATE TABLE IF NOT EXISTS vendas (
+  canal text NOT NULL, dia date NOT NULL, sku text NOT NULL, nome text NOT NULL DEFAULT '', unidades int NOT NULL, PRIMARY KEY (canal, dia, sku));
+CREATE TABLE IF NOT EXISTS perdidas (
+  pedido text PRIMARY KEY, tipo text NOT NULL, vendida_em timestamptz NOT NULL, nome text NOT NULL, sku text NOT NULL, quantidade int NOT NULL,
+  imagem text, valor numeric(12,2) NOT NULL, reembolso numeric(12,2) NOT NULL, coberta boolean NOT NULL,
+  situacao text NOT NULL DEFAULT '', usuario_id int REFERENCES usuarios(id), marcada_em timestamptz);
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -582,6 +601,83 @@ async def auditar() -> None:
         log("auditoria com falha", type(e).__name__, str(e)[:300])
 
 
+DIAS_VENDAS = 30
+DIAS_PERDIDAS = 180
+
+
+async def guardar_vendas(canal: str, inicio: datetime.date, linhas: list[dict]) -> int:
+    soma: dict[tuple, list] = {}
+    for x in linhas:
+        # anúncio sem código usa o nome, para não juntar produtos diferentes
+        s = soma.setdefault((x["dia"], (x["sku"] or x["nome"]).strip()), [x["nome"], 0])
+        s[1] += x["unidades"]
+    async with pool.connection() as con, con.transaction():
+        await con.execute("DELETE FROM vendas WHERE canal=%s AND dia >= %s", (canal, inicio))
+        async with con.cursor() as cur:
+            await cur.executemany("INSERT INTO vendas (canal, dia, sku, nome, unidades) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (canal, dia, sku) DO UPDATE SET unidades=EXCLUDED.unidades",
+                                  [(canal, dia, sku, nome, n) for (dia, sku), (nome, n) in soma.items() if dia >= inicio])
+    return sum(n for _, n in soma.values())
+
+
+async def ler_vendas() -> None:
+    """Quantas unidades de cada produto saíram por dia. Relê os últimos dias, porque o pedido ainda pode ser pago ou cancelado."""
+    agora = datetime.datetime.now(UTC)
+    hoje = agora.astimezone(BRT).date()
+    for cliente, ler in ((canais.ml, canais.vendas_ml), (canais.shopee, canais.vendas_shopee)):
+        nome = f"vendas {cliente.nome}"
+        antes = await lido_ate(nome)
+        if not cliente.configurado or (antes and antes > agora - datetime.timedelta(hours=6)):
+            continue
+        inicio = max(hoje - datetime.timedelta(days=DIAS_VENDAS), antes.astimezone(BRT).date() - datetime.timedelta(days=5)) if antes else hoje - datetime.timedelta(days=DIAS_VENDAS)
+        try:
+            log(f"{nome}: {await guardar_vendas(cliente.nome, inicio, await ler(inicio))} unidades desde {inicio}")
+            await marcar_lido(nome, agora)
+        except CanalErro as e:
+            log(nome, e)
+    if canais.amazon.configurado:
+        try:
+            r = await canais.relatorio_amazon(canais.RELATORIO_VENDAS, await lido_ate("vendas Amazon"), DIAS_VENDAS)
+            if r:
+                linhas = canais.vendas_amazon(r[1])
+                inicio = min((x["dia"] for x in linhas), default=hoje)
+                log(f"vendas Amazon: {await guardar_vendas('Amazon', inicio, linhas)} unidades desde {inicio}")
+                await marcar_lido("vendas Amazon", r[0])
+        except CanalErro as e:
+            log("vendas Amazon", e)
+
+
+async def ler_perdidas() -> None:
+    agora = datetime.datetime.now(UTC)
+    antes = await lido_ate("perdidas no transporte")
+    if not canais.ml.configurado or (antes and antes > agora - datetime.timedelta(hours=3)):
+        return
+    try:
+        achadas = await canais.perdidas_ml(agora.astimezone(BRT).date() - datetime.timedelta(days=DIAS_PERDIDAS))
+        tem = {x["pedido"] for x in await sql("SELECT pedido FROM perdidas WHERE imagem IS NOT NULL")}
+        for x in achadas:
+            foto = None if x["pedido"] in tem or not x["anuncio"] else await canais.foto_do_anuncio(x["anuncio"])
+            await sql("INSERT INTO perdidas (pedido, tipo, vendida_em, nome, sku, quantidade, imagem, valor, reembolso, coberta) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                      "ON CONFLICT (pedido) DO UPDATE SET tipo=EXCLUDED.tipo, imagem=coalesce(EXCLUDED.imagem, perdidas.imagem), reembolso=EXCLUDED.reembolso, coberta=EXCLUDED.coberta",
+                      (x["pedido"], x["tipo"], x["vendida_em"], x["nome"], x["sku"], x["quantidade"], foto, x["valor"], x["reembolso"], x["coberta"]))
+        # a que voltou a andar deixa de ser perdida, a não ser que alguém já tenha marcado
+        await sql("DELETE FROM perdidas WHERE situacao='' AND NOT pedido = ANY(%s)", ([x["pedido"] for x in achadas],))
+        await marcar_lido("perdidas no transporte", agora)
+        log("perdidas no transporte:", ", ".join(f"{x['s']}={x['n']} (R$ {x['v']})" for x in await sql(
+            f"SELECT {SITUACAO_PERDIDA} AS s, count(*) AS n, sum(p.valor) AS v FROM perdidas p GROUP BY 1 ORDER BY 1")))
+    except CanalErro as e:
+        log("perdidas no transporte:", e)
+
+
+async def ciclo_vendas() -> None:
+    while True:
+        for f in (ler_perdidas, ler_vendas, ler_custos_dos_erros):
+            try:
+                await f()
+            except Exception as e:  # noqa: BLE001
+                log(f"falha {f.__name__}: {type(e).__name__}: {str(e)[:300]}")
+        await asyncio.sleep(INTERVALO)
+
+
 async def ciclo(cliente: canais.ClienteMCP, funcao, intervalo: int = INTERVALO):
     """Repete a leitura de um canal; erro fica visível na tela e no log."""
     while True:
@@ -740,13 +836,26 @@ CHEGADA = ("coalesce(d.chegou_em, (CASE WHEN d.manual THEN d.criada_em END AT TI
            "(c.recebida_em AT TIME ZONE 'America/Sao_Paulo')::date)")
 REGISTRAR_ATE = f"(CASE WHEN d.canal='{ONSITE}' AND c.registrada_em IS NULL THEN {CHEGADA} + 7 END)"
 HOJE = "(now() AT TIME ZONE 'America/Sao_Paulo')::date"
+DIA_LIMITE = "(({}) + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo' - interval '1 second'"
+# avaria no transporte ou erro do cliente, sem ninguém ter anotado ainda o que foi feito
+CONTESTAR = "(d.causa IN ('transporte', 'comprador') AND r.devolucao_id IS NULL)"
+# o prazo de quem ainda tem algo a fazer: responder ou conferir, contestar, pedir compensação e registrar no T-REX
+AGIR_ATE = (f"least(CASE WHEN c.devolucao_id IS NULL AND d.etapa IN ('responder', 'chegou') THEN d.prazo END, "
+            f"CASE WHEN r.devolucao_id IS NULL AND d.compensar_ate > now() THEN d.compensar_ate END, "
+            f"CASE WHEN {CONTESTAR} THEN d.prazo END, {DIA_LIMITE.format(REGISTRAR_ATE)})")
+FIM_DO_DIA = DIA_LIMITE.format(HOJE)
 FILTROS = {
     "conferir": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
     "responder": "c.devolucao_id IS NULL AND d.etapa='responder' AND d.prazo > now()",
     "analise": "c.devolucao_id IS NULL AND d.etapa='analise'",
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
     "atrasadas": f"c.devolucao_id IS NULL AND d.etapa='caminho' AND {ATRASADA}",
-    "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
+    "vence_hoje": f"{AGIR_ATE} >= now() AND {AGIR_ATE} <= {FIM_DO_DIA}",
+    "vence_3": f"{AGIR_ATE} > {FIM_DO_DIA} AND {AGIR_ATE} <= {FIM_DO_DIA} + interval '3 days'",
+    "vence_7": f"{AGIR_ATE} > {FIM_DO_DIA} + interval '3 days' AND {AGIR_ATE} <= {FIM_DO_DIA} + interval '7 days'",
+    "vencidas": f"((c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)) OR coalesce({AGIR_ATE} < now(), false))",
+    "chegaram_hoje": f"(c.recebida_em AT TIME ZONE 'America/Sao_Paulo')::date = {HOJE}",
+    "problema_mes": f"c.estado <> 'perfeito' AND c.recebida_em >= date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo'",
     "compensar": "d.compensar_ate > now() AND r.devolucao_id IS NULL",
     "reclamacoes": "d.tipo='reclamacao' AND d.caso='aberto'",
     "registrar": f"{REGISTRAR_ATE} IS NOT NULL",
@@ -755,8 +864,10 @@ FILTROS = {
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
     # chegou de volta na Pliar, com ou sem bipe, e a venda ainda não tem nota de devolução autorizada
     "sem_nota": "d.tipo <> 'reclamacao' AND (d.etapa='chegou' OR c.devolucao_id IS NOT NULL) AND coalesce(c.estado, '') <> 'vazio' AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
+    "contestar": CONTESTAR,
     "contestando": "r.contestacao = 'aberta'",
-    "resultado": "c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL",
+    "erros": CULPA_PLIAR,
+    "resultado": f"c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL AND NOT {CONTESTAR}",
     "conferidas": "c.devolucao_id IS NOT NULL",
     "todas": "true",
 }
@@ -767,10 +878,10 @@ NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em,
                   "ORDER BY n.id DESC LIMIT 1) nd ON true")
 JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO}"
 ORDEM = {"conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
-         "contestando": "r.alterado_em", "vencidas": "d.prazo DESC NULLS LAST", "todas": "d.criada_em DESC NULLS LAST"}
+         "contestando": "r.alterado_em", "erros": "coalesce(c.recebida_em, d.criada_em) DESC", "vencidas": "d.prazo DESC NULLS LAST", "vence_hoje": AGIR_ATE, "vence_3": AGIR_ATE, "vence_7": AGIR_ATE, "chegaram_hoje": "c.recebida_em DESC", "problema_mes": "c.recebida_em DESC", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
            "d.afeta_reputacao, d.criada_em, d.itens, d.manual, d.tipo, d.caso, d.decisao, d.decidida_em, d.reembolso, d.reembolso_em, d.pago_por, d.compensado, d.compensar_ate, c.estado, c.recebida_em, u.nome AS conferida_por, "
-           f"{REGISTRAR_ATE} AS registrar_ate")
+           f"{REGISTRAR_ATE} AS registrar_ate, d.comprado->0->>'imagem' AS foto")
 
 
 def saida(d, codigo: int = 200) -> Response:
@@ -819,25 +930,108 @@ async def ligacoes() -> list[dict]:
                 "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.olist)]
 
 
+SITUACOES_PERDIDA = {"conferir": "Falta conferir", "cobrar": "Cobrar do Mercado Livre", "pago": "Paga", "sem": "Sem direito"}
+# sem marca de ninguém: se o comprador não foi reembolsado ou o Mercado Livre cobriu, a venda parece paga
+SITUACAO_PERDIDA = "CASE WHEN p.situacao <> '' THEN p.situacao WHEN p.coberta OR p.reembolso = 0 THEN 'pago' ELSE 'conferir' END"
+
+
+async def api_alerta(req: Request):
+    """Faixa do topo, em todas as telas: o que vence hoje."""
+    await usuario(req)
+    return saida(await sql(f"SELECT count(*) AS n, coalesce(array_agg(DISTINCT d.canal), '{{}}') AS canais {JUNCAO_TUDO} WHERE {FILTROS['vence_hoje']}", um=True))
+
+
+def foto_da_linha(x: dict) -> str | None:
+    return next((i["imagem"] for i in [*(x["comprado"] or []), *x["itens"]] if i.get("imagem")), None)
+
+
 async def api_painel(req: Request):
-    """Tela de entrada: o que fazer agora, números do período e situação de cada marketplace."""
+    """Tela de entrada: prazos, situação do dia, o que fazer agora e números do período. Vale para todos os canais ou para um só."""
     u = await usuario(req)
-    dias = {"7": 7, "30": 30, "60": 60}.get(req.query_params.get("dias"), 30)
+    p = req.query_params
+    dias = {"7": 7, "30": 30, "60": 60}.get(p.get("dias"), 30)
+    so, um_canal = ("", []) if not p.get("canal") else (" AND d.canal = %s", [p["canal"]])
     periodo = "d.criada_em > now() - %s * interval '1 day' AND d.situacao_canal NOT IN ('CANCELLED', 'cancelled')"
+    onde, args = f"WHERE {periodo}{so}", [dias, *um_canal]
     f = FILTROS
+    erros = await erros_nossos(f" AND coalesce(c.recebida_em, d.criada_em) > now() - %s * interval '1 day'{so}", args)
     return saida({
-        "usuario": {"nome": u["nome"], "admin": u["admin"]}, "dias": dias, "contagem": await contar(), "canais": await ligacoes(),
-        "numeros": await sql("SELECT count(*) AS total, coalesce(sum(d.valor), 0) AS valor, count(c.devolucao_id) AS conferidas, "
+        "erros": {"n": len(erros), "total": round(sum(x["custo_erro"]["total"] for x in erros), 2), "incompletas": sum(bool(x["custo_erro"]["falta"]) for x in erros)},
+        "usuario": {"nome": u["nome"], "admin": u["admin"]}, "dias": dias, "contagem": await contar(so, um_canal), "canais": await ligacoes(),
+        "numeros": await sql("SELECT count(*) AS total, coalesce(sum(d.valor), 0) AS valor, count(c.devolucao_id) AS conferidas, count(*) FILTER (WHERE c.destino = 'venda') AS para_venda, "
                              "count(*) FILTER (WHERE c.estado <> 'perfeito') AS com_problema, coalesce(sum(r.recuperado), 0) AS recuperado "
-                             f"{JUNCAO_TUDO} WHERE {periodo}", (dias,), um=True),
+                             f"{JUNCAO_TUDO} {onde}", args, um=True),
+        "extra": await sql(f"SELECT min(coalesce(d.entregue_em, d.canal_em)) FILTER (WHERE {f['sem_nota']}) AS sem_nota_desde, "
+                           f"coalesce(sum(d.valor) FILTER (WHERE {f['sem_nota']}), 0) AS sem_nota_valor, coalesce(sum(d.valor) FILTER (WHERE {f['problema_mes']}), 0) AS problema_valor, "
+                           f"count(*) FILTER (WHERE c.devolucao_id IS NULL AND NOT d.manual AND d.etapa='chegou' AND coalesce(d.entregue_em, d.canal_em) >= {INICIO_APP}) AS sem_bipe "
+                           f"{JUNCAO_TUDO} WHERE true{so}", um_canal, um=True),
+        "perdidas": await sql(f"SELECT count(*) AS n, coalesce(sum(p.valor), 0) AS valor FROM perdidas p WHERE {SITUACAO_PERDIDA} IN ('conferir', 'cobrar')", um=True)
+        if p.get("canal") in (None, "", "Mercado Livre") else {"n": 0, "valor": 0},
+        "hoje": [{"id": x["id"], "hora": x["recebida_em"], "canal": x["canal"], "produto": _itens(x["itens"]), "foto": foto_da_linha(x),
+                  "nota_venda": (x["nota"] or {}).get("numero"), "nota_devolucao": x["nd_numero"], "estado": x["estado"], "falta": pendencias(x)}
+                 for x in await linhas_relatorio(f"WHERE {f['chegaram_hoje']}{so}", um_canal, "c.recebida_em DESC", "LIMIT 10")],
         "por_canal": await sql(f"SELECT d.canal, count(*) FILTER (WHERE {periodo}) AS total, coalesce(sum(d.valor) FILTER (WHERE {periodo}), 0) AS valor, "
                                f"count(*) FILTER (WHERE {f['responder']}) AS responder, count(*) FILTER (WHERE {f['conferir']}) AS conferir, "
                                f"count(*) FILTER (WHERE {f['caminho']}) AS caminho {JUNCAO_TUDO} GROUP BY 1 ORDER BY 2 DESC, 1", (dias, dias)),
-        "motivos": await sql(f"SELECT d.motivo AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
-        "produtos": await sql(f"SELECT coalesce(d.itens->0->>'nome', 'Sem produto') AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
-        "urgentes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE (c.devolucao_id IS NULL AND d.prazo > now() AND d.etapa IN ('responder', 'chegou')) "
-                              f"OR {REGISTRAR_ATE} <= {HOJE} + 2 ORDER BY coalesce({REGISTRAR_ATE}::timestamptz, d.prazo) LIMIT 6"),
+        "motivos": await sql(f"SELECT d.motivo AS nome, count(*) AS total {JUNCAO} {onde} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", args),
+        "produtos": await sql(f"SELECT coalesce(d.itens->0->>'nome', 'Sem produto') AS nome, count(*) AS total {JUNCAO} {onde} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", args),
     })
+
+
+async def api_perdidas(req: Request):
+    """Vendas do Mercado Livre perdidas, roubadas ou danificadas no transporte, para conferir se o valor foi pago. Só anota: nada vai ao canal."""
+    u = await usuario(req)
+    if req.method == "POST":
+        b = await corpo(req)
+        if b.get("situacao") not in SITUACOES_PERDIDA:
+            raise Recusa("Situação inválida.")
+        r = await sql("UPDATE perdidas SET situacao=%s, usuario_id=%s, marcada_em=now() WHERE pedido=%s RETURNING pedido", (b["situacao"], u["id"], str(b.get("pedido") or "")), um=True)
+        if not r:
+            raise Recusa("Venda não encontrada.", 404)
+        await sql("INSERT INTO eventos (usuario_id, acao, detalhe) VALUES (%s, 'perdida', %s)", (u["id"], Jsonb({"pedido": r["pedido"], "situacao": b["situacao"]})))
+    linhas = await sql(f"SELECT p.pedido, p.tipo, p.vendida_em, p.nome, p.quantidade, p.imagem, p.valor, p.reembolso, p.coberta, p.marcada_em, u.nome AS por, {SITUACAO_PERDIDA} AS situacao "
+                       "FROM perdidas p LEFT JOIN usuarios u ON u.id=p.usuario_id ORDER BY p.vendida_em DESC")
+    return saida({"situacoes": SITUACOES_PERDIDA, "tipos": canais.PERDAS, "dias": DIAS_PERDIDAS, "lida_em": await lido_ate("perdidas no transporte"), "perdidas": linhas})
+
+
+# Devolvidas e vendidas pelo mesmo código de anúncio. A Amazon não lista a devolução do Onsite, então nela conta o reembolso;
+# no envio próprio, só o reembolso que veio com devolução, porque o resto costuma ser cancelamento.
+TAXA = """
+WITH volta AS (
+  SELECT d.canal, coalesce(nullif(trim(i->>'sku'), ''), i->>'nome') AS sku, i->>'nome' AS nome, (i->>'quantidade')::numeric::int AS n, d.motivo, d.id::text AS dev, i->>'imagem' AS imagem
+  FROM devolucoes d, jsonb_array_elements(d.itens) i
+  WHERE d.canal IN ('Shopee', 'Mercado Livre') AND d.tipo <> 'reclamacao' AND d.situacao_canal NOT IN ('CANCELLED', 'cancelled') AND (d.criada_em AT TIME ZONE 'America/Sao_Paulo')::date >= %(inicio)s
+  UNION ALL
+  SELECT 'Amazon', i.key, NULL, i.value::int, (SELECT d.motivo FROM devolucoes d WHERE d.pedido=a.pedido AND d.canal=a.canal AND d.motivo NOT LIKE 'Motivo não%%' LIMIT 1), a.pedido, NULL
+  FROM reembolsos_amazon_canal a, jsonb_each_text(a.itens) i
+  WHERE (a.em AT TIME ZONE 'America/Sao_Paulo')::date >= %(inicio)s AND (a.canal <> 'Amazon envio próprio' OR EXISTS (SELECT 1 FROM devolucoes d WHERE d.pedido=a.pedido AND d.canal=a.canal AND d.tipo='devolucao'))
+), v AS (
+  SELECT lower(sku) AS k, max(sku) AS sku, max(nome) AS nome, sum(unidades) AS vendidas FROM vendas WHERE dia >= %(inicio)s AND (%(canal)s = '' OR canal = %(canal)s) GROUP BY 1
+), t AS (
+  SELECT lower(sku) AS k, max(sku) AS sku, max(nome) AS nome, max(imagem) AS imagem, sum(n) AS devolvidas, count(DISTINCT dev) AS casos,
+    mode() WITHIN GROUP (ORDER BY nullif(motivo, '')) AS motivo, string_agg(DISTINCT canal, ', ' ORDER BY canal) AS canais
+  FROM volta WHERE n > 0 AND (%(canal)s = '' OR canal = %(canal)s) GROUP BY 1
+)
+SELECT t.sku, coalesce(t.nome, v.nome, t.sku) AS nome, t.imagem, t.devolvidas, t.casos, t.motivo, t.canais, coalesce(v.vendidas, 0) AS vendidas,
+  CASE WHEN v.vendidas > 0 THEN round(100.0 * t.devolvidas / v.vendidas, 1) END AS taxa
+FROM t LEFT JOIN v USING (k)
+"""
+CANAIS_TAXA = ("Shopee", "Mercado Livre", "Amazon")
+
+
+async def api_taxa(req: Request):
+    """Taxa de devolução por produto: de cada 100 unidades vendidas no período, quantas voltaram."""
+    await usuario(req)
+    canal = req.query_params.get("canal", "")
+    if canal and canal not in CANAIS_TAXA:
+        raise Recusa("Canal inválido.")
+    ate = datetime.datetime.now(BRT).date()
+    p = {"inicio": ate - datetime.timedelta(days=DIAS_VENDAS), "canal": canal}
+    por_canal = await sql("SELECT canal, sum(unidades) AS vendidas FROM vendas WHERE dia >= %s GROUP BY 1", (p["inicio"],))
+    lidos = {x["canal"]: x["vendidas"] for x in por_canal}
+    linhas = await sql(TAXA + " ORDER BY t.devolvidas DESC, taxa DESC NULLS LAST, nome", p)
+    return saida({"dias": DIAS_VENDAS, "canais": [{"canal": c, "vendidas": lidos.get(c, 0)} for c in CANAIS_TAXA],
+                  "vendidas": lidos.get(canal, 0) if canal else sum(lidos.values()), "devolvidas": sum(x["devolvidas"] for x in linhas), "produtos": linhas})
 
 
 def codigos_lidos(texto: str) -> list[str]:
@@ -1058,8 +1252,17 @@ def sugestao(d: dict, c: dict | None, ate: datetime.date | None = None) -> dict 
             return {"tipo": "registrar", "texto": "Registre agora no T-REX, da Amazon, e devolva o produto ao estoque Onsite. " + limite.strip()}
         return {"tipo": "registrar", "texto": f"Registre agora no T-REX com o estado real ({ESTADOS[e].lower()}). " + limite +
                                              "As fotos ficam guardadas aqui para pedir o reembolso ao Suporte ao Vendedor da Amazon."}
-    if d["canal"] == AMAZON_PROPRIO and e in ("incompleto", "avariado", "trocado", "vazio"):
+    culpa = CULPA_DE.get(c["causa"])
+    if culpa == "pliar":
+        return {"tipo": "aceitar", "texto": "Erro nosso: aceite a devolução e não conteste. O custo está na conta dos nossos erros."}
+    if d["canal"] == AMAZON_PROPRIO and culpa in ("transporte", "cliente") or d["canal"] == AMAZON_PROPRIO and e in ("incompleto", "avariado", "trocado", "vazio"):
         return {"tipo": "contestar", "texto": "Se a Amazon já debitou o pedido, abra um SAFE-T com as fotos. São 7 dias corridos a partir da entrega ou do aviso de reembolso, o que vier primeiro."}
+    if culpa == "transporte":
+        return {"tipo": "contestar", "texto": "Avaria no transporte: conteste no site do canal com as fotos do pacote e do produto."}
+    if culpa == "cliente" and e != "perfeito":
+        return {"tipo": "contestar", "texto": "Erro do cliente: conteste no site do canal com as fotos e o vídeo da conferência."}
+    if culpa == "cliente":
+        return {"tipo": "contestar", "texto": "O motivo alegado pelo cliente não apareceu na conferência. Conteste no site do canal com as fotos."}
     if e == "errado":
         return {"tipo": "aceitar", "texto": "Falha nossa: aceite a devolução. A causa fica registrada para corrigir a separação."}
     if e in ("incompleto", "avariado", "trocado", "vazio"):
@@ -1071,9 +1274,24 @@ def sugestao(d: dict, c: dict | None, ate: datetime.date | None = None) -> dict 
     return {"tipo": "aceitar", "texto": "Nada a contestar."}
 
 
+async def completar_comprado(d: dict) -> None:
+    """Foto e variação do que foi vendido, lidas uma vez só. Se o canal demorar, a tela abre sem elas."""
+    if d["comprado"] is not None or not d["pedido"]:
+        return
+    try:
+        itens = await asyncio.wait_for(canais.comprado(d["canal"], d["pedido"]), 8)
+    except (CanalErro, TimeoutError, KeyError):
+        return
+    # num pedido com vários produtos, mostra primeiro os que estão voltando
+    voltam = {(i.get("sku") or "").lower() for i in d["itens"]}
+    d["comprado"] = [i for i in itens if i["sku"].lower() in voltam] or itens
+    await sql("UPDATE devolucoes SET comprado=%s WHERE id=%s", (Jsonb(d["comprado"]), d["id"]))
+
+
 async def api_detalhe(req: Request):
     await usuario(req)
     d = await achar(req)
+    await completar_comprado(d)
     if d["nota"] is None and d["pedido"] and canais.olist.configurado:
         nota = await canais.talvez(canais.nota_de_venda(d["pedido"], d["canal"] if d["canal"].startswith("Amazon") else ""))
         if nota:
@@ -1088,8 +1306,9 @@ async def api_detalhe(req: Request):
     d.pop("codigos")
     registro = await registro_onsite(d) if d["canal"] == ONSITE else None
     em = await sql("SELECT estado, detalhe FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
-    return saida({"emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
-                  "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS,
+    custo = custo_do_erro({**d, "destino": (c or {}).get("destino"), "recuperado": (res or {}).get("recuperado")}, await ler_custos()) if CULPA_DE.get(d["causa"]) == "pliar" else None
+    return saida({"custo_erro": custo, "emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
+                  "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "culpas": CULPAS, "destinos": DESTINOS,
                                "lacres": LACRES, "embalagens": EMBALAGENS}})
 
 
@@ -1151,7 +1370,160 @@ async def api_conferir(req: Request):
               "ON CONFLICT (devolucao_id) DO UPDATE SET estado=EXCLUDED.estado, causa=EXCLUDED.causa, destino=EXCLUDED.destino, "
               "faltando=EXCLUDED.faltando, observacao=EXCLUDED.observacao, lacre=EXCLUDED.lacre, embalagem=EXCLUDED.embalagem, alterada_em=now()",
               (d["id"], u["id"], estado, causa, destino, Jsonb(faltando), obs, lacre, embalagem))
+    await marcar_causa(d, causa)
     await evento(d["id"], u, "conferida", {"lacre": lacre, "embalagem": embalagem, "estado": estado, "causa": causa, "destino": destino, "faltando": faltando, "observacao": obs})
+    return await api_detalhe(req)
+
+
+async def marcar_causa(d: dict, causa: str) -> None:
+    """Guarda de quem foi o erro. Se foi da Pliar, já busca o que o canal cobrou e o custo do produto."""
+    await sql("UPDATE devolucoes SET causa=%s WHERE id=%s", (causa, d["id"]))
+    if CULPA_DE.get(causa) != "pliar":
+        return
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(buscar_custos(d), 8)
+
+
+async def buscar_custos(d: dict) -> None:
+    if d["custo_em"] is None or d["custo_em"] < datetime.datetime.now(UTC) - datetime.timedelta(days=1):
+        with contextlib.suppress(CanalErro):
+            valor = await canais.custo_no_canal(d["canal"], d["pedido"], d["chave"])
+            await sql("UPDATE devolucoes SET custo_canal=%s, custo_em=now() WHERE id=%s", (valor, d["id"]))
+    for i in d["itens"]:
+        if i.get("sku") and not await sql("SELECT 1 FROM custos WHERE produto=%s", (produto_do_custo(i),), um=True):
+            valor = await canais.talvez(canais.custo_no_olist(i["sku"]))
+            if valor:
+                await sql("INSERT INTO custos (produto, custo, origem) VALUES (%s, %s, 'Olist') ON CONFLICT DO NOTHING", (produto_do_custo(i), valor))
+
+
+async def ler_custos_dos_erros() -> None:
+    """O débito do canal pode entrar dias depois: relê uma vez por dia, por dois meses."""
+    for d in await sql(f"SELECT d.* FROM devolucoes d WHERE {CULPA_PLIAR} AND (d.custo_em IS NULL OR (d.custo_em < now() - interval '1 day' AND d.criada_em > now() - interval '60 days')) LIMIT 60"):
+        await buscar_custos(d)
+    sem = [x for x in await sql(PRODUTOS_CUSTO) if x["custo"] is None]
+    log(f"custos: {len(sem)} produtos sem custo; os que mais voltam:", ", ".join(f"{x['sku'] or x['nome'][:40]} ({x['devolvidas']})" for x in sem[:12]))
+
+
+def produto_do_custo(i: dict) -> str:
+    return (i.get("sku") or i["nome"]).strip().lower()
+
+
+async def ler_custos() -> dict[str, float]:
+    return {x["produto"]: float(x["custo"]) for x in await sql("SELECT produto, custo FROM custos")}
+
+
+def custo_do_erro(x: dict, custos: dict[str, float]) -> dict:
+    """Quanto um erro nosso custou: frete e taxas do canal, mais o custo do produto que não volta à venda, menos o recuperado.
+
+    O reembolso fica de fora: é a venda desfeita. O que o app não sabe vai em "falta" e não entra na soma."""
+    falta, itens, produto = [], [], 0.0
+    if x["custo_canal"] is None:
+        falta.append("frete e taxas não informados pelo canal")
+    for i in x["itens"]:
+        k = produto_do_custo(i)
+        n = (x["perdidos"] or {}).get(k)
+        if n is None:
+            n = {"venda": 0, "descarte": int(i["quantidade"]), "nada": int(i["quantidade"])}.get(x["destino"])
+        itens.append({"produto": k, "nome": i["nome"], "quantidade": int(i["quantidade"]), "perdidas": n, "custo": custos.get(k)})
+        if n and k in custos:
+            produto += n * custos[k]
+    if any(i["perdidas"] is None for i in itens) or not itens:
+        falta.append("unidades perdidas não informadas")
+    if any(i["perdidas"] and i["custo"] is None for i in itens):
+        falta.append("custo do produto não informado")
+    canal, recuperado = float(x["custo_canal"] or 0), float(x["compensado"] if x["recuperado"] is None else x["recuperado"])
+    # None = não informado; só vale zero quando se sabe que nada se perdeu
+    sem_custo = not itens or any(i["perdidas"] is None or (i["perdidas"] and i["custo"] is None) for i in itens)
+    return {"canal": None if x["custo_canal"] is None else canal, "itens": itens, "produto": None if sem_custo and not produto else round(produto, 2), "recuperado": recuperado,
+            "total": round(max(0.0, canal + produto - recuperado), 2), "falta": falta}
+
+
+async def erros_nossos(onde: str, args) -> list[dict]:
+    """Devoluções marcadas como erro da Pliar, com o custo de cada uma."""
+    linhas, pedidos = await linhas_relatorio(f"WHERE {CULPA_PLIAR}{onde}", args, "coalesce(c.recebida_em, d.criada_em) DESC"), set()
+    for x in linhas:
+        # o extrato é do pedido: com duas devoluções do mesmo pedido, a cobrança conta uma vez só
+        if x["canal"] == "Shopee" and x["pedido"] and x["custo_canal"] is not None:
+            if x["pedido"] in pedidos:
+                x["custo_erro"] = custo_do_erro({**x, "custo_canal": 0}, {i["produto"]: i["custo"] for i in x["custo_erro"]["itens"] if i["custo"] is not None})
+            pedidos.add(x["pedido"])
+    return linhas
+
+
+# um produto por linha: o código vale para todos os canais. Primeiro os que travam a conta de um erro nosso, depois os que mais voltam
+PRODUTOS_CUSTO = f"""
+WITH p AS (
+  SELECT lower(trim(coalesce(nullif(i->>'sku', ''), i->>'nome'))) AS produto, max(i->>'sku') AS sku, max(i->>'nome') AS nome, max(i->>'imagem') AS imagem,
+    sum((i->>'quantidade')::numeric)::int AS devolvidas, count(*) FILTER (WHERE {CULPA_PLIAR}) AS erros
+  FROM devolucoes d, jsonb_array_elements(d.itens) i WHERE d.situacao_canal NOT IN ('CANCELLED', 'cancelled') GROUP BY 1)
+SELECT p.*, k.custo, k.origem, k.em, u.nome AS por FROM p LEFT JOIN custos k ON k.produto=p.produto LEFT JOIN usuarios u ON u.id=k.usuario_id
+ORDER BY (k.custo IS NOT NULL), (p.erros > 0) DESC, p.devolvidas DESC, p.nome"""
+
+
+async def guardar_custo(produto: str, valor: float, origem: str, u: dict) -> None:
+    await sql("INSERT INTO custos (produto, custo, origem, usuario_id) VALUES (%s, %s, %s, %s) ON CONFLICT (produto) DO UPDATE SET custo=EXCLUDED.custo, "
+              "origem=EXCLUDED.origem, usuario_id=EXCLUDED.usuario_id, em=now() WHERE custos.custo <> EXCLUDED.custo", (produto, valor, origem, u["id"]))
+
+
+async def api_custos(req: Request):
+    """Custo de compra de cada produto. O Olist está quase todo zerado, então a equipe digita uma vez por produto."""
+    u = await usuario(req)
+    if req.method == "POST":
+        b = await corpo(req)
+        produto = str(b.get("produto") or "").strip().lower()[:300]
+        if not produto:
+            raise Recusa("Produto inválido.")
+        if str(b.get("custo") or "").strip():
+            await guardar_custo(produto, ler_valor(str(b["custo"])), "Digitado", u)
+        else:
+            await sql("DELETE FROM custos WHERE produto=%s", (produto,))
+    return saida({"produtos": await sql(PRODUTOS_CUSTO)})
+
+
+async def api_erros(req: Request):
+    """Relatório dos nossos erros: quanto custaram, por tipo de erro e por devolução."""
+    await usuario(req)
+    p = req.query_params
+    dias = {"7": 7, "30": 30, "60": 60}.get(p.get("dias"), 30)
+    linhas = await erros_nossos(" AND coalesce(c.recebida_em, d.criada_em) > now() - %s * interval '1 day'", [dias])
+    tipos: dict[str, dict] = {}
+    for x in linhas:
+        t = tipos.setdefault(x["causa"], {"nome": CAUSAS[x["causa"]], "total": 0, "valor": 0.0})
+        t["total"] += 1
+        t["valor"] += x["custo_erro"]["total"]
+    soma = {k: round(sum(x["custo_erro"][k] or 0 for x in linhas), 2) for k in ("canal", "produto", "recuperado", "total")}
+    return saida({"dias": dias, **soma, "reembolso": round(sum(float(x["reembolso"]) for x in linhas), 2), "incompletas": sum(bool(x["custo_erro"]["falta"]) for x in linhas),
+                  "tipos": sorted(tipos.values(), key=lambda t: -t["valor"]),
+                  "erros": [{"id": x["id"], "canal": x["canal"], "pedido": x["pedido"], "produto": _itens(x["itens"]), "causa": CAUSAS[x["causa"]],
+                             "foto": foto_da_linha(x),
+                             "cobrado": x["custo_erro"]["canal"], "perda": x["custo_erro"]["produto"], "recuperado": x["custo_erro"]["recuperado"],
+                             "total": x["custo_erro"]["total"], "falta": x["custo_erro"]["falta"]} for x in linhas]})
+
+
+async def api_culpa(req: Request):
+    """De quem foi o erro, para casos sem conferência, e o custo do produto perdido por erro nosso. Só anota: nada vai ao canal."""
+    u = await usuario(req)
+    d, b = await achar(req), await corpo(req)
+    if "causa" in b:
+        if b["causa"] not in CAUSAS:
+            raise Recusa("Marque de quem foi o erro.")
+        await marcar_causa(d, b["causa"])
+        await sql("UPDATE conferencias SET causa=%s, alterada_em=now() WHERE devolucao_id=%s", (b["causa"], d["id"]))
+    perdidos, novos = dict(d["perdidos"] or {}), {}
+    for i in d["itens"]:
+        k = produto_do_custo(i)
+        x = next((x for x in b.get("itens") or [] if isinstance(x, dict) and x.get("produto") == k), None)
+        if not x:
+            continue
+        if str(x.get("perdidas") or "0").isdigit() and x.get("perdidas") not in (None, ""):
+            perdidos[k] = min(int(i["quantidade"]), int(x["perdidas"]))
+        if str(x.get("custo") or "").strip():
+            novos[k] = ler_valor(str(x["custo"]))
+    for k, valor in novos.items():
+        await guardar_custo(k, valor, "Digitado", u)
+    if perdidos:
+        await sql("UPDATE devolucoes SET perdidos=%s WHERE id=%s", (Jsonb(perdidos), d["id"]))
+    await evento(d["id"], u, "de quem foi o erro", {"causa": b.get("causa") or d["causa"], "perdidos": perdidos, "custos": novos})
     return await api_detalhe(req)
 
 
@@ -1174,7 +1546,7 @@ def ler_valor(texto: str) -> float:
     if "," in t or re.fullmatch(r"\d{1,3}(\.\d{3})+", t):
         t = t.replace(".", "").replace(",", ".")
     if not re.fullmatch(r"\d{1,5}(\.\d{1,2})?", t):
-        raise Recusa("Valor recuperado inválido. Escreva como 29,90.")
+        raise Recusa("Valor inválido. Escreva como 29,90.")
     return float(t)
 
 
@@ -1436,7 +1808,7 @@ async def api_resumo(req: Request):
         "dias": dias, "total": (await sql(f"SELECT count(*) AS n {JUNCAO} {onde}", (dias,), um=True))["n"],
         "canal": await grupo("d.canal"), "motivo": await grupo("d.motivo"),
         "produto": await grupo("coalesce(d.itens->0->>'nome', 'Sem produto')"),
-        "causa": [{**g, "nome": CAUSAS.get(g["nome"], g["nome"])} for g in await grupo("c.causa", "AND c.causa IS NOT NULL")],
+        "causa": [{**g, "nome": CAUSAS.get(g["nome"], g["nome"])} for g in await grupo("d.causa", "AND d.causa <> ''")],
     })
 
 
@@ -1453,7 +1825,7 @@ def pendencias(x: dict) -> str:
         elif x["nd_situacao"] in ("1", "5"):
             falta.append("Autorizar nota de devolução")
     if not x["contestacao"]:
-        falta.append("Registrar resultado")
+        falta.append("Contestar no canal" if CULPA_DE.get(x["causa"]) in ("transporte", "cliente") else "Registrar resultado")
     elif x["contestacao"] == "aberta":
         falta.append("Aguardar contestação")
     return ", ".join(falta) or "Nada"
@@ -1478,7 +1850,9 @@ RELATORIO = [
     ("onde", "Onde está", 24, None, lambda x: ETAPAS.get(x["etapa"], x["etapa"])), ("prazo", "Prazo", 12, DATA, lambda x: _dia(x["prazo"])),
     ("previsao", "Previsão de chegada", 12, DATA, lambda x: _dia(x["previsao"])), ("entregue", "Entregue em", 12, DATA, lambda x: _dia(x["entregue_em"])),
     ("recebida", "Recebida em", 12, DATA, lambda x: _dia(x["recebida_em"])), ("por", "Conferida por", 16, None, lambda x: x["por"]),
-    ("estado", "Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("causa", "Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
+    ("estado", "Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("culpa", "De quem foi o erro", 16, None, lambda x: NOME_CULPA.get(CULPA_DE.get(x["causa"]))),
+    ("causa", "Causa real", 28, None, lambda x: CAUSAS.get(x["causa"])), ("custo", "Custo do nosso erro", 14, REAL, lambda x: x["custo_erro"] and x["custo_erro"]["total"]),
+    ("custo_falta", "Falta para fechar o custo", 30, None, lambda x: x["custo_erro"] and ", ".join(x["custo_erro"]["falta"])),
     ("faltando", "Peças faltando", 30, None, lambda x: _itens(x["faltando"])), ("destino", "Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
     ("observacao", "Observação", 40, None, lambda x: x["observacao"]), ("fotos", "Fotos e vídeos", 10, "0", lambda x: x["fotos"]),
     ("tipo", "Tipo", 24, None, lambda x: TIPOS.get(x["tipo"], TIPOS["devolucao"])), ("caso", "Reclamação", 14, None, lambda x: CASOS.get(x["caso"])),
@@ -1624,9 +1998,13 @@ async def api_reembolsos(req: Request):
 
 
 async def linhas_relatorio(onde: str = "", args=(), ordem: str = "d.criada_em DESC", corte: str = "") -> list[dict]:
-    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.lacre, c.embalagem, c.recebida_em, c.registrada_em, {REGISTRAR_ATE} AS registrar_ate, u.nome AS por, "
+    linhas = await sql(f"SELECT d.*, c.estado, c.destino, c.faltando, c.observacao, c.lacre, c.embalagem, c.recebida_em, c.registrada_em, {REGISTRAR_ATE} AS registrar_ate, u.nome AS por, "
                      f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
                      f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO_TUDO} {onde} ORDER BY {ordem}, d.id DESC {corte}", args)
+    custos = await ler_custos()
+    for x in linhas:
+        x["custo_erro"] = custo_do_erro(x, custos) if CULPA_DE.get(x["causa"]) == "pliar" else None
+    return linhas
 
 
 async def api_relatorio(req: Request):
@@ -1765,7 +2143,7 @@ async def vida(app):
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
-               asyncio.create_task(auditar()),
+               asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
@@ -1779,13 +2157,13 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/", pagina), Route("/saude", saude),
     Route("/api/entrar", api_entrar, methods=["POST"]), Route("/api/primeiro", api_primeiro, methods=["POST"]),
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
-    Route("/api/painel", api_painel), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
+    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/devolucoes/{id:int}/chegada", api_chegada, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
-    Route("/api/resumo", api_resumo), Route("/api/relatorio", api_relatorio),
+    Route("/api/resumo", api_resumo), Route("/api/erros", api_erros), Route("/api/custos", api_custos, methods=["GET", "POST"]), Route("/api/devolucoes/{id:int}/culpa", api_culpa, methods=["POST"]), Route("/api/relatorio", api_relatorio),
     Route("/api/reclamacoes", api_reclamacoes), Route("/api/reembolsos", api_reembolsos), Route("/api/devolucoes.xlsx", api_excel),
     Route("/api/t-rex.xlsx", api_trex), Route("/api/t-rex", api_trex_feito, methods=["POST"]),
     Mount("/static", StaticFiles(directory=BASE / "static")),
