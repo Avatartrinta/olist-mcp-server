@@ -433,6 +433,16 @@ async def conferir_chave_v2() -> dict:
             "tabelas": tabelas.get("status"), "natureza": str(ID_NATUREZA_DEVOLUCAO) in texto}
 
 
+def formato_da_chave() -> str:
+    """Pista para achar a chave errada sem mostrar nenhum pedaço dela."""
+    t = OLIST_V2_TOKEN
+    tipo = ("identificador de aplicativo da API v3" if t.lower().startswith("tiny-api") else "token temporário da API v3" if t.startswith("eyJ")
+            else "endereço de site" if "://" in t else "só números" if t.isdigit() else "hexadecimal" if re.fullmatch(r"[0-9a-fA-F]+", t)
+            else "letras e números" if t.isalnum() else "com outros símbolos")
+    iguais = [n for n in ("OLIST_MCP_TOKEN", "SHOPEE_MCP_TOKEN", "ML_MCP_TOKEN", "CODIGO_INICIAL") if t and t == limpar_token(os.environ.get(n, ""))]
+    return f"{len(t)} caracteres, {tipo}, espaço ou quebra no meio={bool(re.search(r'[\s]', t))}, letras fora do padrão={not t.isascii()}, igual a {iguais or 'nenhuma outra'}"
+
+
 class SemResposta(CanalErro):
     """O pedido de criação saiu e não houve resposta clara: a nota pode ou não existir."""
 

@@ -856,7 +856,7 @@ async def chave_do_olist() -> str:
     except CanalErro:
         return "O Olist não respondeu agora. Tente de novo em instantes."
     if not r["aceita"]:
-        log("chave v2 do Olist recusada:", r["motivo"])
+        log("chave v2 do Olist recusada:", r["motivo"], "|", canais.formato_da_chave())
         return "O Olist recusou a chave cadastrada no Railway."
     # o CNPJ de quem vende vai dentro da chave de cada nota de venda
     nosso = await sql("SELECT substr(nota->>'chave', 7, 14) AS cnpj, count(*) FROM devolucoes WHERE length(nota->>'chave')=44 GROUP BY 1 ORDER BY 2 DESC LIMIT 1", um=True)
