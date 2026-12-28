@@ -416,24 +416,22 @@ OLIST_V2_TOKEN = os.environ.get("OLIST_API_V2_TOKEN", "").strip().strip("\"'")
 
 
 async def conferir_chave_v2() -> dict:
-    """Só leitura: diz se o Olist aceita a chave, de que CNPJ ela é e se a natureza de devolução existe na conta."""
-    async def ler(servico: str) -> tuple[dict, str]:
+    """Só leitura: diz se o Olist aceita a chave e de que CNPJ ela é."""
+    async def ler(servico: str) -> dict:
         r = None
         try:
             async with httpx.AsyncClient(timeout=30) as http:
                 r = await http.post(f"{OLIST_V2_URL}/{servico}.php", data={"token": OLIST_V2_TOKEN, "formato": "json"})
-            return r.json()["retorno"], r.text
+            return r.json()["retorno"]
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             # só o tipo do erro: a mensagem pode trazer o que foi enviado
             print(f"Olist v2 {servico}: {type(e).__name__}, HTTP {r.status_code if r is not None else 'sem resposta'}", flush=True)
             raise CanalErro("o Olist não respondeu") from None
-    conta, _ = await ler("info")
+    conta = await ler("info")
     if conta.get("status") != "OK":
         erros = [str(e.get("erro") if isinstance(e, dict) else e) for e in conta.get("erros") or []]
         return {"aceita": False, "motivo": "; ".join(erros)[:200] or f"erro {conta.get('codigo_erro')}"}
-    tabelas, texto = await ler("tabelas.nota.fiscal")
-    return {"aceita": True, "cnpj": re.sub(r"\D", "", str((conta.get("conta") or {}).get("cnpj_cpf") or "")),
-            "tabelas": tabelas.get("status"), "natureza": str(ID_NATUREZA_DEVOLUCAO) in texto}
+    return {"aceita": True, "cnpj": re.sub(r"\D", "", str((conta.get("conta") or {}).get("cnpj_cpf") or ""))}
 
 
 def formato_da_chave() -> str:

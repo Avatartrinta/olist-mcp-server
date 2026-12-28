@@ -861,7 +861,7 @@ async def chave_do_olist() -> str:
     # o CNPJ de quem vende vai dentro da chave de cada nota de venda
     nosso = await sql("SELECT substr(nota->>'chave', 7, 14) AS cnpj, count(*) FROM devolucoes WHERE length(nota->>'chave')=44 GROUP BY 1 ORDER BY 2 DESC LIMIT 1", um=True)
     mesma = bool(nosso) and nosso["cnpj"] == r["cnpj"]
-    log(f"chave v2 do Olist aceita: mesma empresa das vendas={mesma if nosso else 'sem nota para comparar'}, tabelas={r['tabelas']}, natureza de devolução na conta={r['natureza']}")
+    log(f"chave v2 do Olist aceita: mesma empresa das vendas={mesma if nosso else 'sem nota para comparar'}")
     if nosso and not mesma:
         return "A chave do Olist cadastrada no Railway é de outra empresa."
     return ""
