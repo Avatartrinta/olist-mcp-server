@@ -182,19 +182,19 @@ async def anuncios_do_pedido(pedido: str) -> list[dict]:
             for i in d.get("OrderItems") or [] if i.get("ASIN")]
 
 
-async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str, str], dict]:
-    """Reembolsos lançados no extrato desde a data, somados por pedido, horário do lançamento e canal."""
+async def reembolsos_amazon(desde: datetime.datetime) -> list[dict]:
+    """Reembolsos lançados no extrato desde a data."""
     for tamanho in (100, 30, 10):
         try:
             return await _reembolsos_amazon(desde, tamanho)
         except CanalErro as e:
             if str(e) != "resposta ilegível" or tamanho == 10:  # resposta grande demais chega cortada
                 raise
-    return {}
+    return []
 
 
-async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tuple[str, str, str], dict]:
-    achados: dict[tuple[str, str, str], dict] = {}
+async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> list[dict]:
+    achados: list[dict] = []
     params = {"PostedAfter": desde.strftime("%Y-%m-%dT%H:%M:%SZ"), "MaxResultsPerPage": str(tamanho)}
     for _ in range(2000):
         d = await amazon_get("/finances/v0/financialEvents", params)
@@ -202,7 +202,7 @@ async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tup
         for lista in ("RefundEventList", "GuaranteeClaimEventList", "ChargebackEventList"):
             for ev in eventos.get(lista) or []:
                 if ev.get("AmazonOrderId") and ev.get("PostedDate"):
-                    somar_reembolso(achados, ev)
+                    achados.append(ev)
         if not d.get("NextToken"):
             return achados
         params = {"NextToken": d["NextToken"], "MaxResultsPerPage": str(tamanho)}
@@ -210,21 +210,36 @@ async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tup
     raise CanalErro("extrato longo demais")
 
 
-def canal_do_reembolso(ev: dict, item: dict) -> str:
-    """No extrato, a venda com logística da Amazon traz SellerOrderId. Nela, só o Classic separa o imposto; no Onsite ele vem zerado."""
+def tem_imposto(linhas: list[dict] | None) -> bool:
+    return any(c.get("ChargeType") == "Tax" and float((c.get("ChargeAmount") or {}).get("CurrencyAmount") or 0) for c in linhas or [])
+
+
+def falta_a_venda(ev: dict) -> bool:
+    """O reembolso sem imposto não diz o canal: no Classic ele às vezes vem zerado também. Quem diz é a venda."""
+    return bool(ev.get("SellerOrderId")) and any(not tem_imposto(i.get("ItemChargeAdjustmentList")) for i in ev.get("ShipmentItemAdjustmentList") or [])
+
+
+async def skus_classic(pedido: str) -> list[str] | None:
+    """Produtos do pedido vendidos pelo Classic, o único em que a venda separa o imposto. None = a venda não está no extrato."""
+    d = await amazon_get(f"/finances/v0/orders/{pedido}/financialEvents", {})
+    itens = [i for ev in (d.get("FinancialEvents") or {}).get("ShipmentEventList") or [] for i in ev.get("ShipmentItemList") or []]
+    return sorted({i.get("SellerSKU") or "" for i in itens if tem_imposto(i.get("ItemChargeList"))}) if itens else None
+
+
+def canal_do_reembolso(ev: dict, item: dict, classic=()) -> str:
+    """No extrato, a venda com logística da Amazon traz SellerOrderId. classic = produtos do pedido vendidos pelo Classic."""
     if not ev.get("SellerOrderId"):
         return "Amazon envio próprio"
-    imposto = any(c.get("ChargeType") == "Tax" and float((c.get("ChargeAmount") or {}).get("CurrencyAmount") or 0) for c in item.get("ItemChargeAdjustmentList") or [])
-    return "Amazon FBA Classic" if imposto else "Amazon FBA Onsite"
+    return "Amazon FBA Classic" if tem_imposto(item.get("ItemChargeAdjustmentList")) or (item.get("SellerSKU") or "") in classic else "Amazon FBA Onsite"
 
 
-def somar_reembolso(achados: dict, ev: dict) -> None:
+def somar_reembolso(achados: dict, ev: dict, classic=()) -> None:
     """valor = o que voltou ao comprador; debito = o que saiu da Pliar, já com as tarifas que a Amazon devolveu."""
     def soma(linhas, campo):
         return sum(float((x.get(campo) or {}).get("CurrencyAmount") or 0) for x in linhas or [])
     for i in ev.get("ShipmentItemAdjustmentList") or []:
         # um mesmo pedido pode misturar Onsite e Classic
-        r = achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"], canal_do_reembolso(ev, i)), {"valor": 0.0, "debito": 0.0, "itens": {}})
+        r = achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"], canal_do_reembolso(ev, i, classic)), {"valor": 0.0, "debito": 0.0, "itens": {}})
         voltou = -soma(i.get("ItemChargeAdjustmentList"), "ChargeAmount") - soma(i.get("PromotionAdjustmentList"), "PromotionAmount")
         r["valor"] = round(r["valor"] + voltou, 2)
         r["debito"] = round(r["debito"] + voltou - soma(i.get("ItemFeeAdjustmentList"), "FeeAmount"), 2)

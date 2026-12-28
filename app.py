@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS reembolsos_amazon_canal (
   pedido text NOT NULL, em timestamptz NOT NULL, canal text NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
   itens jsonb NOT NULL, PRIMARY KEY (pedido, em, canal));
 DROP TABLE IF EXISTS reembolsos_amazon;
+CREATE TABLE IF NOT EXISTS amazon_vendas (pedido text PRIMARY KEY, classic jsonb NOT NULL, lida_em timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -367,6 +368,22 @@ async def marcar_lido(nome: str, ate: datetime.datetime) -> None:
     await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES (%s, %s) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=EXCLUDED.ultimo_ok, em=now()", (nome, ate))
 
 
+async def vendas_classic(pedidos: set[str]) -> dict[str, list[str]]:
+    """Quais produtos de cada pedido foram vendidos pelo Classic. A venda não muda, então cada pedido é lido uma vez só."""
+    sabe = {x["pedido"]: x["classic"] for x in await sql("SELECT pedido, classic FROM amazon_vendas WHERE pedido = ANY(%s)", (list(pedidos),))}
+    for pedido in sorted(pedidos - sabe.keys()):
+        await asyncio.sleep(canais.PAUSA_AMAZON)
+        try:
+            skus = await canais.skus_classic(pedido)
+        except CanalErro as e:
+            log("amazon, venda no extrato:", pedido, e)
+            continue
+        if skus is not None:
+            sabe[pedido] = skus
+            await sql("INSERT INTO amazon_vendas (pedido, classic) VALUES (%s, %s) ON CONFLICT (pedido) DO NOTHING", (pedido, Jsonb(skus)))
+    return sabe
+
+
 async def sincronizar_amazon() -> int:
     """A Amazon não tem uma lista única. Junta os relatórios de devolução (Classic e envio próprio) com os reembolsos do extrato,
     que são a única fonte automática do Onsite. Reembolso não prova que há pacote voltando."""
@@ -382,10 +399,17 @@ async def sincronizar_amazon() -> int:
             log(nome, e)
             falha = e
     agora = datetime.datetime.now(UTC)
-    antes = await lido_ate("Amazon: reembolsos por canal")
+    antes = await lido_ate("Amazon: reembolsos pelo imposto da venda")
     # relê uma semana: a Amazon pode demorar dias para lançar
     desde = max(agora - datetime.timedelta(days=DIAS_HISTORICO), antes - datetime.timedelta(days=7)) if antes else agora - datetime.timedelta(days=DIAS_HISTORICO)
-    for (pedido, em, canal), x in (await canais.reembolsos_amazon(desde)).items():
+    lancados = await canais.reembolsos_amazon(desde)
+    classic = await vendas_classic({ev["AmazonOrderId"] for ev in lancados if canais.falta_a_venda(ev)})
+    achados: dict[tuple[str, str, str], dict] = {}
+    for ev in lancados:
+        canais.somar_reembolso(achados, ev, classic.get(ev["AmazonOrderId"], ()))
+    # o canal faz parte da chave: sai o que estava num canal que mudou
+    await sql("DELETE FROM reembolsos_amazon_canal WHERE em >= %s AND pedido = ANY(%s)", (desde, [k[0] for k in achados]))
+    for (pedido, em, canal), x in achados.items():
         if x["valor"] > 0:
             await sql("INSERT INTO reembolsos_amazon_canal (pedido, em, canal, valor, debito, itens) VALUES (%s,%s,%s,%s,%s,%s) "
                       "ON CONFLICT (pedido, em, canal) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens",
@@ -393,7 +417,7 @@ async def sincronizar_amazon() -> int:
             n += 1
     if not antes:  # a primeira leitura guardava a primeira nota do pedido, que podia ser de outro canal: refaz essas linhas
         await sql("DELETE FROM devolucoes d WHERE d.canal LIKE 'Amazon%%' AND NOT d.manual AND d.etapa='reembolsada' AND d.nota->>'canal' <> d.canal " + SEM_USO)
-    await marcar_lido("Amazon: reembolsos por canal", agora)
+    await marcar_lido("Amazon: reembolsos pelo imposto da venda", agora)
     await criar_reembolsadas()
     await aplicar_reembolsos()
     log("amazon por canal:", ", ".join(f"{x['canal']}={x['n']} ({x['r']} com reembolso, R$ {x['v']})" for x in await sql(
