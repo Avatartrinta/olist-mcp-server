@@ -537,6 +537,7 @@ SITUACAO_NOTA = {"1": "Pendente", "2": "Emitida", "3": "Cancelada", "4": "Aguard
 # usa outros CFOPs, como 1907, 2907, 1949 e 2949, e não é devolução.
 CFOP_DEVOLUCAO = {"1201", "1202", "1410", "1411", "2201", "2202", "2410", "2411"}
 CNPJ_AMAZON = "15436940"
+CNPJ_PLIAR = "51952725000110"
 
 
 def devolucao_de_cliente(n: dict) -> bool:
@@ -556,6 +557,35 @@ async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date, conhecid
         pular += 40
         if len(itens) < 40:
             return achadas
+
+
+async def notas_de_entrada(inicio: datetime.date, fim: datetime.date) -> list[dict]:
+    """Todas as notas de entrada do período, sem os dados do comprador ou do fornecedor."""
+    achadas, pular = [], 0
+    while True:
+        r = await olist_sem_pressa("/notas", {"tipo": "E", "dataInicial": inicio.isoformat(), "dataFinal": fim.isoformat(), "limit": 40, "offset": pular})
+        itens = r.get("itens") or []
+        for n in itens:
+            chave, cnpj = n.get("chaveAcesso") or "", re.sub(r"\D", "", (n.get("cliente") or {}).get("cpfCnpj") or "")
+            achadas.append({"id": n["id"], "numero": str(n.get("numero") or ""), "serie": str(n.get("serie") or ""), "data": n.get("dataEmissao") or "",
+                            "situacao": SITUACAO_NOTA.get(str(n.get("situacao") or ""), str(n.get("situacao"))), "origem": (n.get("origem") or {}).get("tipo") or "nenhuma",
+                            "emitente": "sem chave" if len(chave) != 44 else "Pliar" if chave[6:20] == CNPJ_PLIAR else "Amazon" if chave[6:14] == CNPJ_AMAZON else "outra empresa",
+                            "cfops": "+".join(sorted(cfops(n))) or "vazio", "valor": float(n.get("valor") or 0),
+                            "destinatario": "pessoa" if len(cnpj) == 11 else "Amazon" if cnpj.startswith(CNPJ_AMAZON) else "Pliar" if cnpj == CNPJ_PLIAR else "empresa" if cnpj else "vazio",
+                            "devolucao": (n.get("origem") or {}).get("tipo") == "devolucao" or bool(cfops(n) & CFOP_DEVOLUCAO)})
+        pular += 40
+        if len(itens) < 40:
+            return achadas
+
+
+async def venda_referenciada(id_nota: int) -> tuple[str, str, str, str]:
+    """Chave, pedido, canal e número da nota de venda citada na nota de devolução."""
+    chave = re.search(r"(?<!\d)\d{44}(?!\d)", (await olist_sem_pressa(f"/notas/{id_nota}")).get("observacoes") or "")
+    if not chave:
+        return "", "", "", ""
+    r = await olist_sem_pressa("/notas", {"tipo": "S", "numero": int(chave[0][25:34]), "limit": 5})
+    v = next((n for n in r.get("itens") or [] if n.get("chaveAcesso") == chave[0]), {})
+    return chave[0], str((v.get("ecommerce") or {}).get("numeroPedidoEcommerce") or ""), canal_olist(v), str(v.get("numero") or int(chave[0][25:34]))
 
 
 async def venda_da_devolucao(id_nota: int) -> tuple[str, str]:

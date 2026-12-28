@@ -531,6 +531,57 @@ async def aplicar_reembolsos() -> None:
               + SEM_USO)
 
 
+async def auditoria_notas(dias: int = 180) -> None:
+    """Confere todas as notas de entrada do Olist, uma vez: de qual venda é cada devolução, como nasceu e o que chegou sem nota. Só leitura."""
+    nome = f"auditoria das notas de entrada, {dias} dias"
+    if await lido_ate(nome) or not canais.olist.configurado:
+        return
+    hoje = datetime.datetime.now(BRT).date()
+    notas, falhas = [], []
+    async def trecho(a: datetime.date, b: datetime.date):
+        try:
+            notas.extend(await canais.notas_de_entrada(a, b))
+        except CanalErro as e:
+            if a == b:
+                falhas.append(f"{a} ({e})")
+                return
+            meio = a + (b - a) // 2
+            await trecho(a, meio)
+            await trecho(meio + datetime.timedelta(days=1), b)
+    for i in range(0, dias, 5):
+        await trecho(hoje - datetime.timedelta(days=i + 4), hoje - datetime.timedelta(days=i))
+    grupos: dict[tuple, list] = {}
+    for x in notas:
+        g = grupos.setdefault((x["origem"], x["emitente"], x["cfops"], x["destinatario"], x["situacao"]), [0, 0.0])
+        g[0] += 1
+        g[1] += x["valor"]
+    log(f"auditoria: {len(notas)} notas de entrada de {hoje - datetime.timedelta(days=dias - 1)} a {hoje}; dias não lidos: {falhas or 'nenhum'}")
+    for k, g in sorted(grupos.items(), key=str):
+        log("auditoria grupo:", "origem {} | emitente {} | CFOP {} | cliente {} | situação {}".format(*k), f"= {g[0]} (R$ {g[1]:.2f})")
+    for x in notas:
+        if not x["devolucao"]:
+            continue
+        chave, pedido, canal, venda = await canais.venda_referenciada(x["id"])
+        d = await sql("SELECT d.id, d.canal, d.etapa FROM devolucoes d WHERE %s <> '' AND (d.pedido=%s OR %s = ANY(d.codigos) OR d.nota->>'chave'=%s) LIMIT 1", (chave or pedido, pedido, pedido, chave), um=True)
+        log(f"auditoria nota {x['numero']} série {x['serie']} de {x['data']}: situação {x['situacao']}, origem {x['origem']}, emitente {x['emitente']}, R$ {x['valor']}, "
+            f"venda {venda or 'não referenciada'}, canal {canal or '?'}, pedido {pedido or '?'}, no app: {d['etapa'] if d else 'não'}")
+    for x in await sql(f"SELECT d.canal, count(*) AS n, count(*) FILTER (WHERE nd.numero IS NOT NULL AND nd.situacao NOT IN ('1','5')) AS com, count(*) FILTER (WHERE {FILTROS['sem_nota']}) AS sem, "
+                       f"coalesce(sum(d.valor) FILTER (WHERE {FILTROS['sem_nota']}), 0) AS v, min(d.canal_em)::date AS de, max(d.canal_em)::date AS ate, "
+                       f"count(*) FILTER (WHERE d.nota->>'id' IS NULL) AS sem_venda {JUNCAO_TUDO} "
+                       "WHERE d.tipo <> 'reclamacao' AND (d.etapa='chegou' OR c.devolucao_id IS NOT NULL) GROUP BY 1 ORDER BY 1"):
+        log(f"auditoria chegaram {x['canal']}: {x['n']}, com nota {x['com']}, sem nota {x['sem']} (R$ {x['v']}), de {x['de']} a {x['ate']}, venda não ligada {x['sem_venda']}")
+    log("auditoria reembolsadas sem pacote confirmado:", ", ".join(f"{x['canal']}={x['n']}, com nota {x['com']}" for x in await sql(
+        f"SELECT d.canal, count(*) AS n, count(nd.numero) AS com {JUNCAO_TUDO} WHERE d.etapa IN ('reembolsada', 'armazem') GROUP BY 1 ORDER BY 1")))
+    await marcar_lido(nome, datetime.datetime.now(UTC))
+
+
+async def auditar() -> None:
+    try:
+        await auditoria_notas()
+    except Exception as e:  # noqa: BLE001
+        log("auditoria com falha", type(e).__name__, str(e)[:300])
+
+
 async def ciclo(cliente: canais.ClienteMCP, funcao, intervalo: int = INTERVALO):
     """Repete a leitura de um canal; erro fica visível na tela e no log."""
     while True:
@@ -702,6 +753,8 @@ FILTROS = {
     "registrar_perto": f"{REGISTRAR_ATE} BETWEEN {HOJE} AND {HOJE} + 2",
     "registrar_vencido": f"{REGISTRAR_ATE} < {HOJE}",
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
+    # chegou de volta na Pliar, com ou sem bipe, e a venda ainda não tem nota de devolução autorizada
+    "sem_nota": "d.tipo <> 'reclamacao' AND (d.etapa='chegou' OR c.devolucao_id IS NOT NULL) AND coalesce(c.estado, '') <> 'vazio' AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
     "contestando": "r.contestacao = 'aberta'",
     "resultado": "c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL",
     "conferidas": "c.devolucao_id IS NOT NULL",
@@ -1712,6 +1765,7 @@ async def vida(app):
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
+               asyncio.create_task(auditar()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
