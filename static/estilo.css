@@ -133,3 +133,15 @@ label.botao:focus-within{outline:3px solid var(--pessego);outline-offset:2px}
 .ler label.botao{display:flex;align-items:center;justify-content:center;position:relative}
 .ler form{grid-column:1/-1}
 .ler .botao{margin:0}
+@media(min-width:900px){.filtros.seis{grid-template-columns:repeat(3,1fr)}}
+.relatorio td,.relatorio th{text-align:left;white-space:normal;padding:.6rem .7rem;font-size:.92rem}.relatorio td a{color:var(--marca);font-weight:600}
+.relatorio .numero{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+@media(min-width:900px){.rolagem{overflow-x:auto;background:var(--papel);border:1px solid var(--linha);border-radius:12px}
+.relatorio{width:max-content;min-width:100%}.relatorio th{background:var(--marca);color:#fff;font-weight:600;vertical-align:bottom}.relatorio td{max-width:260px;min-width:96px}
+.relatorio tbody tr:hover td{background:var(--marca-clara)}.relatorio .c-produtos{min-width:240px}.relatorio .c-texto,.relatorio .c-observacao,.relatorio .c-feito,.relatorio .c-falta{min-width:200px}
+.relatorio td.c-pedido{position:sticky;left:0;background:var(--papel);box-shadow:1px 0 var(--linha);min-width:150px;overflow-wrap:anywhere}.relatorio th.c-pedido{position:sticky;left:0}}
+@media(max-width:899px){.relatorio,.relatorio tbody{display:block}.relatorio thead,.relatorio .sem{display:none}
+.relatorio tr{display:grid;grid-template-columns:1fr auto;gap:.15rem .8rem;background:var(--papel);border:1px solid var(--linha);border-radius:12px;padding:.8rem 1rem;margin-bottom:.6rem}
+.relatorio td{border:0;padding:0;grid-column:1/-1}.relatorio td.numero{text-align:left}.relatorio td.c-valor{text-align:right}.relatorio td::before{content:attr(data-nome);color:var(--suave)}
+.relatorio .c-pedido,.relatorio .c-aberta,.relatorio .c-canal,.relatorio .c-valor{grid-column:auto}.relatorio .c-pedido::before,.relatorio .c-aberta::before,.relatorio .c-canal::before,.relatorio .c-valor::before,.relatorio .c-produtos::before,.relatorio .c-motivo::before{content:none}
+.relatorio .c-pedido{order:1;overflow-wrap:anywhere}.relatorio .c-pedido a{display:inline-block;padding:.35rem 0}.relatorio .c-aberta{order:2;text-align:right;padding-top:.35rem}.relatorio .c-canal{order:3;color:var(--suave)}.relatorio .c-valor{order:4;font-weight:600}.relatorio .c-produtos{order:5;font-weight:600}.relatorio td{order:6}}

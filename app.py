@@ -1092,31 +1092,41 @@ def pendencias(x: dict) -> str:
     return ", ".join(falta) or "Nada"
 
 
+def _dia(v):
+    return v.astimezone(BRT).replace(tzinfo=None) if v else None
+
+
+def _itens(itens) -> str:
+    return ", ".join(f"{i['quantidade']:g}x {i['nome']}" for i in itens or [])
+
+
+DEU_CERTO = {"nao": "Não contestada", "aberta": "Aguardando", "ganha": "Sim", "perdida": "Não"}
+DATA, REAL = "dd/mm/yyyy", "R$ #,##0.00"
+# a planilha e a lista na tela saem daqui: (chave, nome, largura na planilha, formato, valor)
+RELATORIO = [
+    ("canal", "Canal", 20, None, lambda x: x["canal"]), ("pedido", "Pedido", 24, None, lambda x: x["pedido"]),
+    ("aberta", "Aberta em", 12, DATA, lambda x: _dia(x["criada_em"])), ("produtos", "Produtos", 50, None, lambda x: _itens(x["itens"])),
+    ("valor", "Valor da devolução", 14, REAL, lambda x: float(x["valor"])),
+    ("motivo", "Motivo", 28, None, lambda x: x["motivo"]), ("texto", "Texto do comprador", 45, None, lambda x: x["texto_comprador"]),
+    ("onde", "Onde está", 24, None, lambda x: ETAPAS.get(x["etapa"], x["etapa"])), ("prazo", "Prazo", 12, DATA, lambda x: _dia(x["prazo"])),
+    ("previsao", "Previsão de chegada", 12, DATA, lambda x: _dia(x["previsao"])), ("entregue", "Entregue em", 12, DATA, lambda x: _dia(x["entregue_em"])),
+    ("recebida", "Recebida em", 12, DATA, lambda x: _dia(x["recebida_em"])), ("por", "Conferida por", 16, None, lambda x: x["por"]),
+    ("estado", "Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("causa", "Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
+    ("faltando", "Peças faltando", 30, None, lambda x: _itens(x["faltando"])), ("destino", "Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
+    ("observacao", "Observação", 40, None, lambda x: x["observacao"]), ("fotos", "Fotos e vídeos", 10, "0", lambda x: x["fotos"]),
+    ("feito", "O que foi feito", 45, None, lambda x: x["feito"]), ("contestacao", "Contestação", 32, None, lambda x: CONTESTACOES.get(x["contestacao"])),
+    ("deu_certo", "Deu certo?", 16, None, lambda x: DEU_CERTO.get(x["contestacao"])),
+    ("recuperado", "Valor recuperado", 14, REAL, lambda x: float(x["recuperado"]) if x["contestacao"] else None),
+    ("nota_venda", "Nota de venda", 12, None, lambda x: (x["nota"] or {}).get("numero")), ("nota_devolucao", "Nota de devolução", 12, None, lambda x: x["nd_numero"]),
+    ("nota_situacao", "Situação da nota de devolução", 18, None, lambda x: canais.SITUACAO_NOTA.get(x["nd_situacao"])),
+    ("nota_em", "Nota de devolução em", 12, DATA, lambda x: x["nd_em"]),
+    ("registrada", "Registrada no C Return", 14, DATA, lambda x: _dia(x["registrada_em"])), ("falta", "O que falta", 45, None, pendencias),
+    ("rastreio", "Rastreio", 24, None, lambda x: x["rastreio"]),
+]
+
+
 def montar_excel(linhas: list[dict]) -> bytes:
-    dia = lambda v: v.astimezone(BRT).replace(tzinfo=None) if v else None  # noqa: E731
-    lista = lambda itens: ", ".join(f"{i['quantidade']:g}x {i['nome']}" for i in itens or [])  # noqa: E731
-    simnao = {"nao": "Não contestada", "aberta": "Aguardando", "ganha": "Sim", "perdida": "Não"}
-    data, real = "dd/mm/yyyy", "R$ #,##0.00"
-    colunas = [
-        ("Canal", 20, None, lambda x: x["canal"]), ("Pedido", 24, None, lambda x: x["pedido"]),
-        ("Aberta em", 12, data, lambda x: dia(x["criada_em"])), ("Produtos", 50, None, lambda x: lista(x["itens"])),
-        ("Valor da devolução", 14, real, lambda x: float(x["valor"])),
-        ("Motivo", 28, None, lambda x: x["motivo"]), ("Texto do comprador", 45, None, lambda x: x["texto_comprador"]),
-        ("Onde está", 24, None, lambda x: ETAPAS.get(x["etapa"], x["etapa"])), ("Prazo", 12, data, lambda x: dia(x["prazo"])),
-        ("Previsão de chegada", 12, data, lambda x: dia(x["previsao"])), ("Entregue em", 12, data, lambda x: dia(x["entregue_em"])),
-        ("Recebida em", 12, data, lambda x: dia(x["recebida_em"])), ("Conferida por", 16, None, lambda x: x["por"]),
-        ("Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
-        ("Peças faltando", 30, None, lambda x: lista(x["faltando"])), ("Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
-        ("Observação", 40, None, lambda x: x["observacao"]), ("Fotos e vídeos", 10, "0", lambda x: x["fotos"]),
-        ("O que foi feito", 45, None, lambda x: x["feito"]), ("Contestação", 32, None, lambda x: CONTESTACOES.get(x["contestacao"])),
-        ("Deu certo?", 16, None, lambda x: simnao.get(x["contestacao"])),
-        ("Valor recuperado", 14, real, lambda x: float(x["recuperado"]) if x["contestacao"] else None),
-        ("Nota de venda", 12, None, lambda x: (x["nota"] or {}).get("numero")), ("Nota de devolução", 12, None, lambda x: x["nd_numero"]),
-        ("Situação da nota de devolução", 18, None, lambda x: canais.SITUACAO_NOTA.get(x["nd_situacao"])),
-        ("Nota de devolução em", 12, data, lambda x: x["nd_em"]),
-        ("Registrada no C Return", 14, data, lambda x: dia(x["registrada_em"])), ("O que falta", 45, None, pendencias),
-        ("Rastreio", 24, None, lambda x: x["rastreio"]),
-    ]
+    real, colunas = REAL, [c[1:] for c in RELATORIO]
     livro = Workbook()
     aba = livro.active
     aba.title = "Devoluções"
@@ -1167,11 +1177,55 @@ def montar_excel(linhas: list[dict]) -> bytes:
     return s.getvalue()
 
 
-async def api_excel(req: Request):
+MES = "date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo')"
+PERIODOS = {**{str(n): f"d.criada_em > now() - interval '{n} days'" for n in (7, 30, 60, 90)},
+            "mes": f"d.criada_em >= {MES} AT TIME ZONE 'America/Sao_Paulo'",
+            "passado": f"d.criada_em >= ({MES} - interval '1 month') AT TIME ZONE 'America/Sao_Paulo' AND d.criada_em < {MES} AT TIME ZONE 'America/Sao_Paulo'",
+            "tudo": "true"}
+ORDENS = {"recentes": "d.criada_em DESC NULLS LAST", "antigas": "d.criada_em ASC NULLS LAST", "valor": "d.valor DESC"}
+LINHAS_RELATORIO = 50
+
+
+def filtro_relatorio(p) -> tuple[str, list, str]:
+    """Os mesmos filtros valem para a lista na tela e para a planilha dela."""
+    periodo, situacao, ordem = p.get("periodo", "30"), p.get("situacao", "todas"), p.get("ordem", "recentes")
+    if periodo not in PERIODOS or situacao not in FILTROS or ordem not in ORDENS:
+        raise Recusa("Filtro inválido.")
+    onde = f"WHERE {PERIODOS[periodo]} AND {FILTROS[situacao]} AND d.situacao_canal NOT IN ('CANCELLED', 'cancelled')"
+    args = []
+    for nome, campo in (("canal", "d.canal"), ("motivo", "d.motivo")):
+        if p.get(nome):
+            onde += f" AND {campo} = %s"
+            args.append(p[nome])
+    busca, mais = condicao_busca(p.get("q", ""))
+    return onde + busca, args + mais, ORDENS[ordem]
+
+
+async def linhas_relatorio(onde: str = "", args=(), ordem: str = "d.criada_em DESC", corte: str = "") -> list[dict]:
+    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, u.nome AS por, "
+                     f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
+                     f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO_TUDO} {onde} ORDER BY {ordem}, d.id DESC {corte}", args)
+
+
+async def api_relatorio(req: Request):
+    """Relatório em lista: uma devolução por linha, com os mesmos campos da planilha."""
     await usuario(req)
-    linhas = await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, u.nome AS por, "
-                       f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
-                       f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO} ORDER BY d.criada_em DESC")
+    p = req.query_params
+    onde, args, ordem = filtro_relatorio(p)
+    pagina = min(1000, int(p["pagina"])) if p.get("pagina", "").isdigit() else 0
+    soma = await sql(f"SELECT count(*) AS total, coalesce(sum(d.valor), 0) AS valor, coalesce(sum(r.recuperado), 0) AS recuperado {JUNCAO_TUDO} {onde}", args, um=True)
+    linhas = await linhas_relatorio(onde, args, ordem, f"LIMIT {LINHAS_RELATORIO} OFFSET {pagina * LINHAS_RELATORIO}")
+    return saida({**soma, "tem_mais": (pagina + 1) * LINHAS_RELATORIO < soma["total"],
+                  "colunas": [{"id": c[0], "nome": c[1], "tipo": {DATA: "data", REAL: "valor"}.get(c[3], "texto")} for c in RELATORIO],
+                  "linhas": [{"id": x["id"], **{c[0]: c[4](x) for c in RELATORIO}} for x in linhas],
+                  "canais": [x["canal"] for x in await sql("SELECT DISTINCT canal FROM devolucoes ORDER BY 1")],
+                  "motivos": [x["motivo"] for x in await sql("SELECT motivo FROM devolucoes WHERE motivo <> '' GROUP BY 1 ORDER BY count(*) DESC, 1")]})
+
+
+async def api_excel(req: Request):
+    """Sem filtro, a base inteira; com filtro, a mesma lista da tela."""
+    await usuario(req)
+    linhas = await linhas_relatorio(*filtro_relatorio(req.query_params)) if req.query_params else await linhas_relatorio()
     nome = f"devolucoes-{datetime.datetime.now(BRT):%Y-%m-%d}.xlsx"
     return Response(await asyncio.to_thread(montar_excel, linhas), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{nome}"', "Cache-Control": "no-store"})
@@ -1239,7 +1293,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
-    Route("/api/resumo", api_resumo), Route("/api/devolucoes.xlsx", api_excel),
+    Route("/api/resumo", api_resumo), Route("/api/relatorio", api_relatorio), Route("/api/devolucoes.xlsx", api_excel),
     Mount("/static", StaticFiles(directory=BASE / "static")),
 ])
 app.add_middleware(Cabecalhos)

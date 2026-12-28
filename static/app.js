@@ -583,6 +583,8 @@ async function telaFotos() {
 }
 
 // ---------- dados ----------
+const visaoRelatorio = lista => h('div', { class: 'abas', role: 'group', 'aria-label': 'Como ver o relatório' }, [['Lista', 'dados'], ['Gráficos', 'dados/graficos']].map(([t, onde]) =>
+  h('button', { 'aria-pressed': String(lista === (t === 'Lista')), onclick: () => { location.hash = onde; } }, t)));
 async function telaDados() {
   const vez = ++estado.vez;
   moldura('dados', carregando());
@@ -591,9 +593,63 @@ async function telaDados() {
   if (vez !== estado.vez) return;
   const tab = (titulo, linhas, vazio) => h('section', { class: 'cartao' }, h('h2', {}, titulo), linhas.length ? barras(linhas, l => `${l.total} · ${reais(l.valor)}`) : h('p', { class: 'suave' }, vazio));
   moldura('dados',
-    h('div', { class: 'cabeca' }, h('h1', {}, `Relatório: ${nDevolucoes(r.total)} em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.xlsx', download: '' }, 'Baixar Excel')),
+    h('div', { class: 'cabeca' }, h('h1', {}, `Relatório: ${nDevolucoes(r.total)} em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.xlsx', download: '' }, 'Baixar tudo em Excel')), visaoRelatorio(false),
     h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaDados(); } }, `${n} dias`))),
     h('div', { class: 'colunas' }, tab('Por canal', r.canal, 'Sem devoluções no período.'), tab('Por motivo', r.motivo, 'Sem devoluções no período.'), tab('Por causa real', r.causa, 'Aparece depois das primeiras conferências.'), tab('Por produto', r.produto, 'Sem devoluções no período.')));
+}
+
+// Uma devolução por linha, com os campos da planilha. No computador é tabela; no celular cada linha vira um bloco.
+const rel = { q: '', periodo: '30', canal: '', situacao: 'todas', motivo: '', ordem: 'recentes', completa: false };
+const PRINCIPAIS = ['pedido', 'aberta', 'canal', 'valor', 'produtos', 'motivo', 'onde', 'estado', 'feito', 'deu_certo', 'recuperado', 'nota_devolucao', 'falta'];
+async function telaRelatorio() {
+  const vez = ++estado.vez;
+  let pagina = 0, pedido = 0, espera, colunas = [];
+  const { completa, ...inicio } = rel, filtros = () => { const { completa: _, ...f } = rel; return new URLSearchParams(f); };
+  const total = h('p', { role: 'status' }), cab = h('tr', {}), corpo = h('tbody', {});
+  const tabela = h('div', { class: 'rolagem', tabindex: '0', role: 'region', 'aria-label': 'Lista de devoluções' }, h('table', { class: 'relatorio' + (completa ? ' completa' : '') }, h('thead', {}, cab), corpo));
+  const mais = h('button', { class: 'botao', style: 'margin:1rem auto;display:none' }, 'Mostrar mais');
+  const excel = h('a', { class: 'botao', style: 'text-decoration:none', download: '' }, 'Baixar esta lista em Excel');
+  const escolha = (id, rotulo, opcoes) => {
+    const s = h('select', { id: 'r-' + id, onchange: () => { rel[id] = s.value; carregar(true); } }, opcoes.map(([v, t]) => h('option', { value: v, selected: inicio[id] === v }, t)));
+    return h('div', {}, h('label', { for: 'r-' + id }, rotulo), s);
+  };
+  const q = h('input', { id: 'q', type: 'search', value: rel.q, placeholder: 'Produto, código ou pedido', enterkeyhint: 'search' });
+  q.oninput = () => { clearTimeout(espera); espera = setTimeout(() => { rel.q = q.value.trim(); carregar(true); }, 350); };
+  const canal = h('div', {}), motivo = h('div', {});
+  const todas = h('input', { type: 'checkbox', id: 'r-completa', checked: completa, onchange: () => { rel.completa = todas.checked; telaRelatorio(); } });
+  const mostrar = () => PRINCIPAIS.map(id => colunas.find(c => c.id === id)).concat(rel.completa ? colunas.filter(c => !PRINCIPAIS.includes(c.id)) : []);
+  const texto = (c, v) => v === null || v === undefined || v === '' ? '' : c.tipo === 'valor' ? reais(v) : c.tipo === 'data' ? String(v).slice(0, 10).split('-').reverse().join('/') : String(v);
+  const linha = d => h('tr', {}, mostrar().map(c => {
+    const t = texto(c, d[c.id]);
+    return h('td', { class: `c-${c.id}${c.tipo === 'valor' ? ' numero' : ''}${t ? '' : ' sem'}`, 'data-nome': c.nome.replace(/[^?]$/, '$&:') + ' ' }, c.id === 'pedido' ? h('a', { href: '#devolucao/' + d.id }, t || 'Sem pedido') : h('span', { class: 'quebra' + (c.id === 'produtos' ? ' curto' : ''), title: c.id === 'produtos' ? t : null }, t));
+  }));
+  async function carregar(doInicio) {
+    const este = ++pedido;
+    if (doInicio) pagina = 0;
+    excel.href = '/api/devolucoes.xlsx?' + filtros();
+    try {
+      const f = filtros(); f.set('pagina', pagina);
+      const r = await api('relatorio?' + f);
+      if (vez !== estado.vez || este !== pedido) return;
+      colunas = r.colunas;
+      if (doInicio) {
+        corpo.replaceChildren(); cab.replaceChildren(...mostrar().map(c => h('th', { scope: 'col', class: `c-${c.id}${c.tipo === 'valor' ? ' numero' : ''}` }, c.nome)));
+        if (!canal.firstChild) { canal.append(escolha('canal', 'Canal', [['', 'Todos'], ...r.canais.map(c => [c, c])])); motivo.append(escolha('motivo', 'Motivo', [['', 'Todos'], ...r.motivos.map(c => [c, c])])); }
+      }
+      corpo.append(...r.linhas.map(linha));
+      total.replaceChildren(...(r.total ? [h('strong', {}, nDevolucoes(r.total)), ` · ${reais(r.valor)} em devoluções · ${reais(r.recuperado)} recuperados`] : ['Nenhuma devolução com esses filtros.']));
+      tabela.style.display = r.total ? '' : 'none';
+      mais.style.display = r.tem_mais ? 'block' : 'none';
+    } catch (e) { if (vez === estado.vez && este === pedido) total.textContent = e.message; }
+  }
+  mais.onclick = () => com(mais, 'Carregando', () => { pagina++; return carregar(false); });
+  moldura('dados', h('div', { class: 'cabeca' }, h('h1', {}, 'Relatório de devoluções'), excel), visaoRelatorio(true),
+    h('div', { class: 'filtros seis' }, h('div', {}, h('label', { for: 'q' }, 'Buscar'), q),
+      escolha('periodo', 'Período', [['7', '7 dias'], ['30', '30 dias'], ['60', '60 dias'], ['90', '90 dias'], ['mes', 'Este mês'], ['passado', 'Mês passado'], ['tudo', 'Todo o período']]),
+      canal, escolha('situacao', 'Situação', [['todas', 'Todas'], ...ABAS.filter(([k]) => k !== 'todas')]), motivo,
+      escolha('ordem', 'Ordem', [['recentes', 'Mais recentes'], ['antigas', 'Mais antigas'], ['valor', 'Maior valor']])),
+    h('div', { class: 'cabeca' }, total, h('label', { class: 'ciente', for: 'r-completa' }, todas, 'Mostrar todas as colunas')), tabela, mais);
+  await carregar(true);
 }
 
 // ---------- conta ----------
@@ -623,7 +679,7 @@ function irPara() {
   scrollTo(0, 0);
   if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
   else if (t === 'fotos') telaFotos();
-  else if (t === 'dados') telaDados();
+  else if (t === 'dados') id === 'graficos' ? telaDados() : telaRelatorio();
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();
   else if (t === 'chegadas') telaChegadas(decodeURIComponent(id || ''));
