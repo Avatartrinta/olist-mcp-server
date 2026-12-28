@@ -149,3 +149,4 @@ label.botao:focus-within{outline:3px solid var(--pessego);outline-offset:2px}
 .copia{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.5rem 0;border-top:1px solid var(--linha,#ddd)}
 .copia>span{min-width:0}
 .copia>span>span{display:block}
+.linha-botoes{display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 1rem}

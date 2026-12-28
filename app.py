@@ -29,6 +29,7 @@ from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -71,6 +72,9 @@ TIPOS = {"devolucao": "Devolução", "reclamacao": "Reclamação sem devolução
 CASOS = {"aberto": "Aberta", "encerrado": "Encerrada"}
 DECISOES = {"comprador": "A favor do comprador", "canal": "O canal cobriu o reembolso", "pliar": "A favor da Pliar", "sem": "Encerrada sem reembolso"}
 PAGOU = {"pliar": "Pliar", "canal": "O canal", "confirmar": "A confirmar no extrato"}
+# o T-REX pergunta do lacre e da embalagem do produto; só o Onsite mostra estes campos
+LACRES = {"fechado": "Lacrado", "aberto": "Lacre aberto", "sem": "Não tem lacre"}
+EMBALAGENS = {"boa": "Embalagem boa", "danificada": "Embalagem danificada", "sem": "Veio sem embalagem"}
 DESTINOS = {"venda": "Volta para venda", "analise": "Vai para análise", "descarte": "Descarte", "nada": "Nada entrou"}
 TIPOS_MIDIA = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
@@ -109,6 +113,7 @@ CREATE TABLE IF NOT EXISTS conferencias (
   faltando jsonb NOT NULL DEFAULT '[]', observacao text NOT NULL DEFAULT '',
   recebida_em timestamptz NOT NULL DEFAULT now(), alterada_em timestamptz NOT NULL DEFAULT now());
 ALTER TABLE conferencias ADD COLUMN IF NOT EXISTS registrada_em timestamptz;
+ALTER TABLE conferencias ADD COLUMN IF NOT EXISTS lacre text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS embalagem text NOT NULL DEFAULT '';
 ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS chegou_em date, ADD COLUMN IF NOT EXISTS anuncios jsonb;
 CREATE TABLE IF NOT EXISTS midias (
   id uuid PRIMARY KEY, devolucao_id int NOT NULL REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
@@ -300,6 +305,20 @@ async def sincronizar_ml() -> int:
     return n
 
 
+async def notas_do_trecho(inicio: datetime.date, fim: datetime.date, tem: set) -> list[dict]:
+    """O Olist às vezes recusa um período inteiro por causa de um dia: divide ao meio até isolar."""
+    try:
+        return await canais.notas_de_devolucao(inicio, fim, tem)
+    except CanalErro as e:
+        if not str(e).startswith("erro 400"):
+            raise
+        log(f"olist recusou as notas de {inicio} a {fim}:", e)
+        if inicio == fim:
+            return []
+        meio = inicio + (fim - inicio) // 2
+        return await notas_do_trecho(inicio, meio, tem) + await notas_do_trecho(meio + datetime.timedelta(days=1), fim, tem)
+
+
 async def sincronizar_olist() -> int:
     """Notas de devolução já emitidas no Olist, ligadas ao pedido da venda que elas referenciam."""
     hoje = datetime.datetime.now(BRT).date()
@@ -308,7 +327,7 @@ async def sincronizar_olist() -> int:
     n, fora = 0, 0
     for dias in range(0, 20 if completo else DIAS_HISTORICO, 10):
         fim = hoje - datetime.timedelta(days=dias)
-        for x in await canais.notas_de_devolucao(fim - datetime.timedelta(days=9), fim, tem):
+        for x in await notas_do_trecho(fim - datetime.timedelta(days=9), fim, tem):
             if not x["de_cliente"]:  # nota de estoque ou armazenagem (FBA, Full): não é devolução
                 fora += 1
                 await sql("DELETE FROM notas_devolucao n WHERE id=%s AND NOT EXISTS (SELECT 1 FROM emissoes e WHERE e.nota_id=n.id)", (x["id"],))
@@ -317,7 +336,11 @@ async def sincronizar_olist() -> int:
             if x["id"] in tem:
                 await sql("UPDATE notas_devolucao SET numero=%s, situacao=%s, valor=%s WHERE id=%s", (x["numero"], x["situacao"], x["valor"], x["id"]))
                 continue
-            chave, pedido = await canais.venda_da_devolucao(x["id"])
+            try:
+                chave, pedido = await canais.venda_da_devolucao(x["id"])
+            except CanalErro as e:  # tenta de novo na próxima leitura
+                log("nota de devolução sem a venda:", x["numero"], e)
+                continue
             await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
                       "ON CONFLICT (id) DO NOTHING", (x["id"], x["numero"], x["situacao"], x["emitida_em"], x["valor"], chave, pedido))
     guardadas = await sql("SELECT count(*) AS n FROM notas_devolucao", um=True)
@@ -464,6 +487,9 @@ async def criar_reembolsadas() -> None:
                    x["em"] + datetime.timedelta(days=7) if x["canal"] == AMAZON_PROPRIO else None, x["em"], x["em"],
                    Jsonb([{"nome": p["nome"], "sku": p["codigo"], "quantidade": p["quantidade"], "imagem": None} for p in (nota or {}).get("pecas") or []]),
                    Jsonb(nota) if nota else None))
+    duvida = await sql(f"SELECT pedido, criada_em, reembolso FROM devolucoes WHERE canal='{ONSITE}' AND nota->>'canal'='{AMAZON_CLASSIC}' ORDER BY criada_em DESC")
+    if duvida:
+        log(f"onsite no extrato e classic no olist: {len(duvida)}:", ", ".join(f"{x['pedido']} ({x['criada_em']:%d/%m} R$ {x['reembolso']})" for x in duvida[:25]))
     if diferem:
         log("amazon, canais diferentes entre extrato e olist:", diferem)
 
@@ -986,17 +1012,27 @@ async def api_detalhe(req: Request):
     registro = await registro_onsite(d) if d["canal"] == ONSITE else None
     em = await sql("SELECT estado, detalhe FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
     return saida({"emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
-                  "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS}})
+                  "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS,
+                               "lacres": LACRES, "embalagens": EMBALAGENS}})
 
 
 async def registro_onsite(d: dict) -> dict:
     """Prazo e dados que o T-REX, da Amazon, pede para registrar a devolução do Onsite."""
+    await completar_anuncios(d)
+    x = await sql(f"SELECT {CHEGADA} AS chegou, {REGISTRAR_ATE} AS ate, {HOJE} AS hoje {JUNCAO} WHERE d.id=%s", (d["id"],), um=True)
+    return {**x, "anuncios": d.pop("anuncios") or [], "rma": rma_onsite(d)}
+
+
+async def completar_anuncios(d: dict):
+    """Busca na Amazon, uma vez só, os ASINs do pedido."""
     if d["anuncios"] is None and canais.AMAZON_PEDIDO.fullmatch(d["pedido"] or "") and canais.amazon.configurado:
         d["anuncios"] = await canais.talvez(canais.anuncios_do_pedido(d["pedido"]))
         if d["anuncios"]:
             await sql("UPDATE devolucoes SET anuncios=%s WHERE id=%s", (Jsonb(d["anuncios"]), d["id"]))
-    x = await sql(f"SELECT {CHEGADA} AS chegou, {REGISTRAR_ATE} AS ate, {HOJE} AS hoje {JUNCAO} WHERE d.id=%s", (d["id"],), um=True)
-    return {**x, "anuncios": d.pop("anuncios") or [], "rma": d["rastreio"] or (d["chave"].removeprefix("avulsa-") if not d["pedido"] else "")}
+
+
+def rma_onsite(d: dict) -> str:
+    return d["rastreio"] or (d["chave"].removeprefix("avulsa-") if not d["pedido"] else "")
 
 
 async def api_chegada(req: Request):
@@ -1031,11 +1067,14 @@ async def api_conferir(req: Request):
                  "quantidade": max(0, min(999, int(float(f.get("quantidade") or 0))))}
                 for f in (b.get("faltando") or [])[:50] if isinstance(f, dict)]
     obs = str(b.get("observacao") or "").strip()[:2000]
-    await sql("INSERT INTO conferencias (devolucao_id, usuario_id, estado, causa, destino, faltando, observacao) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+    lacre, embalagem = b.get("lacre") or "", b.get("embalagem") or ""
+    if lacre not in ("", *LACRES) or embalagem not in ("", *EMBALAGENS):
+        raise Recusa("Lacre ou embalagem inválidos.")
+    await sql("INSERT INTO conferencias (devolucao_id, usuario_id, estado, causa, destino, faltando, observacao, lacre, embalagem) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
               "ON CONFLICT (devolucao_id) DO UPDATE SET estado=EXCLUDED.estado, causa=EXCLUDED.causa, destino=EXCLUDED.destino, "
-              "faltando=EXCLUDED.faltando, observacao=EXCLUDED.observacao, alterada_em=now()",
-              (d["id"], u["id"], estado, causa, destino, Jsonb(faltando), obs))
-    await evento(d["id"], u, "conferida", {"estado": estado, "causa": causa, "destino": destino, "faltando": faltando, "observacao": obs})
+              "faltando=EXCLUDED.faltando, observacao=EXCLUDED.observacao, lacre=EXCLUDED.lacre, embalagem=EXCLUDED.embalagem, alterada_em=now()",
+              (d["id"], u["id"], estado, causa, destino, Jsonb(faltando), obs, lacre, embalagem))
+    await evento(d["id"], u, "conferida", {"lacre": lacre, "embalagem": embalagem, "estado": estado, "causa": causa, "destino": destino, "faltando": faltando, "observacao": obs})
     return await api_detalhe(req)
 
 
@@ -1381,36 +1420,38 @@ RELATORIO = [
 ]
 
 
+def por_celula(aba, linha, coluna, valor, formato=None):
+    cel = aba.cell(linha, coluna)
+    if isinstance(valor, str):
+        # texto do comprador que começa com = viraria fórmula; caracteres de controle quebram o arquivo
+        cel.value = ILLEGAL_CHARACTERS_RE.sub("", valor)[:32000] or None
+        if cel.value:
+            cel.data_type = "s"
+    else:
+        cel.value = valor
+    if formato:
+        cel.number_format = formato
+
+
+def cabecalho(aba, nomes, larguras):
+    for k, (nome, larg) in enumerate(zip(nomes, larguras), 1):
+        cel = aba.cell(1, k, nome)
+        cel.font, cel.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="3E4166")
+        cel.alignment = Alignment(wrap_text=True, vertical="center")
+        aba.column_dimensions[get_column_letter(k)].width = larg
+    aba.row_dimensions[1].height = 32
+
+
 def montar_excel(linhas: list[dict]) -> bytes:
     real, colunas = REAL, [c[1:] for c in RELATORIO]
     livro = Workbook()
     aba = livro.active
     aba.title = "Devoluções"
 
-    def por(aba, linha, coluna, valor, formato=None):
-        cel = aba.cell(linha, coluna)
-        if isinstance(valor, str):
-            # texto do comprador que começa com = viraria fórmula; caracteres de controle quebram o arquivo
-            cel.value = ILLEGAL_CHARACTERS_RE.sub("", valor)[:32000] or None
-            if cel.value:
-                cel.data_type = "s"
-        else:
-            cel.value = valor
-        if formato:
-            cel.number_format = formato
-
-    def cabecalho(aba, nomes, larguras):
-        for k, (nome, larg) in enumerate(zip(nomes, larguras), 1):
-            cel = aba.cell(1, k, nome)
-            cel.font, cel.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="17493C")
-            cel.alignment = Alignment(wrap_text=True, vertical="center")
-            aba.column_dimensions[get_column_letter(k)].width = larg
-        aba.row_dimensions[1].height = 32
-
     cabecalho(aba, [c[0] for c in colunas], [c[1] for c in colunas])
     for i, x in enumerate(linhas, 2):
         for k, (_, _, formato, valor) in enumerate(colunas, 1):
-            por(aba, i, k, valor(x), formato)
+            por_celula(aba, i, k, valor(x), formato)
     aba.freeze_panes = "C2"
     aba.auto_filter.ref = f"A1:{get_column_letter(len(colunas))}{len(linhas) + 1}"
 
@@ -1426,7 +1467,7 @@ def montar_excel(linhas: list[dict]) -> bytes:
         g[4] += float(x["recuperado"] or 0)
     for i, (motivo, g) in enumerate(sorted(grupos.items(), key=lambda p: -p[1][0]), 2):
         for k, (valor, formato) in enumerate(zip([motivo, *g], [None, "0", real, "0", "0", real]), 1):
-            por(resumo, i, k, valor, formato)
+            por_celula(resumo, i, k, valor, formato)
     resumo.freeze_panes = "A2"
     s = io.BytesIO()
     livro.save(s)
@@ -1506,7 +1547,7 @@ async def api_reembolsos(req: Request):
 
 
 async def linhas_relatorio(onde: str = "", args=(), ordem: str = "d.criada_em DESC", corte: str = "") -> list[dict]:
-    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, {REGISTRAR_ATE} AS registrar_ate, u.nome AS por, "
+    return await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.lacre, c.embalagem, c.recebida_em, c.registrada_em, {REGISTRAR_ATE} AS registrar_ate, u.nome AS por, "
                      f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
                      f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO_TUDO} {onde} ORDER BY {ordem}, d.id DESC {corte}", args)
 
@@ -1533,6 +1574,74 @@ async def api_excel(req: Request):
     nome = f"devolucoes-{datetime.datetime.now(BRT):%Y-%m-%d}.xlsx"
     return Response(await asyncio.to_thread(montar_excel, linhas), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{nome}"', "Cache-Control": "no-store"})
+
+
+# na ordem em que o T-REX pergunta, segundo o manual da Amazon (ComoProcessar_T-rex.pdf)
+TREX = [("Registrar até", 13), ("Prazo", 30), ("Pronto para registrar?", 24), ("ID do armazém", 11), ("Estação", 10), ("Número do pedido", 23),
+        ("RMA ou rastreio", 24), ("ASIN", 14), ("Produto", 45), ("Quantidade", 11), ("Problema relatado pelo cliente", 28), ("Como chegou", 28), ("Lacre", 16),
+        ("Embalagem", 22), ("Peças faltando", 28), ("Observação", 36), ("Código para finalizar", 12), ("Chegou em", 12), ("Conferida por", 16)]
+DIAS_ENTRE_PASSADAS = 7
+
+
+def linhas_trex(linhas: list[dict], hoje: datetime.date) -> list[list]:
+    """Uma linha por produto a registrar, do prazo mais curto para o mais longo."""
+    saem = []
+    for x in linhas:
+        ate = x["registrar_ate"]
+        sobra = (ate - hoje).days
+        prazo = (f"Venceu há {-sobra} {'dia' if sobra == -1 else 'dias'}" if sobra < 0 else "Vence hoje" if sobra == 0
+                 else f"Vence em {sobra} {'dia' if sobra == 1 else 'dias'}" + (", antes da próxima passada" if sobra < DIAS_ENTRE_PASSADAS else ""))
+        anuncios = x["anuncios"] or [{"asin": "", "nome": _itens(x["itens"]), "quantidade": None}]
+        falta = [t for t, sim in (("conferir o pacote", not x["estado"]), ("achar o pedido", not x["pedido"]), ("ASIN", x["pedido"] and not x["anuncios"]),
+                                  ("ver qual produto voltou", len(anuncios) > 1)) if sim]
+        for a in anuncios:
+            saem.append([ate, prazo, "Falta " + ", ".join(falta) if falta else "Sim", "SFLK", "ws-01", x["pedido"], rma_onsite(x), a["asin"], a["nome"], a["quantidade"],
+                         x["texto_comprador"] or "Sem comentários", ESTADOS.get(x["estado"]), LACRES.get(x["lacre"]), EMBALAGENS.get(x["embalagem"]),
+                         _itens(x["faltando"]), x["observacao"], "ts123", ate - datetime.timedelta(days=7), x["por"]])
+    return saem
+
+
+def montar_trex(linhas: list[list]) -> bytes:
+    livro = Workbook()
+    aba = livro.active
+    aba.title = "T-REX"
+    cabecalho(aba, [c[0] for c in TREX], [c[1] for c in TREX])
+    cores = {"Venceu": "F6C9C5", "Vence hoje": "F6C9C5", "antes da próxima": "FDF1DA"}
+    for i, x in enumerate(linhas, 2):
+        for k, valor in enumerate(x, 1):
+            por_celula(aba, i, k, valor, DATA if isinstance(valor, datetime.date) else None)
+            aba.cell(i, k).alignment = Alignment(wrap_text=True, vertical="top")
+        cor = next((c for t, c in cores.items() if t in x[1]), None)
+        if cor:
+            aba.cell(i, 1).fill = aba.cell(i, 2).fill = PatternFill("solid", fgColor=cor)
+    aba.freeze_panes = "C2"
+    aba.auto_filter.ref = f"A1:{get_column_letter(len(TREX))}{len(linhas) + 1}"
+    aba.page_setup.orientation, aba.page_setup.fitToHeight, aba.sheet_properties.pageSetUpPr = "landscape", 0, PageSetupProperties(fitToPage=True)
+    s = io.BytesIO()
+    livro.save(s)
+    return s.getvalue()
+
+
+async def api_trex(req: Request):
+    """Planilha para passar as devoluções do Onsite para o T-REX."""
+    await usuario(req)
+    linhas = await linhas_relatorio(f"WHERE {FILTROS['registrar']}", (), f"{REGISTRAR_ATE}")
+    for x in [x for x in linhas if x["anuncios"] is None][:40]:
+        await completar_anuncios(x)
+    hoje = datetime.datetime.now(BRT).date()
+    return Response(await asyncio.to_thread(montar_trex, linhas_trex(linhas, hoje)), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="t-rex-{hoje}.xlsx"', "Cache-Control": "no-store"})
+
+
+async def api_trex_feito(req: Request):
+    """Marca de uma vez, só aqui no app, as devoluções que a equipe já passou para o T-REX."""
+    u = await usuario(req)
+    ids = [i for i in (await corpo(req)).get("ids") or [] if type(i) is int][:300]
+    feitas = await sql(f"UPDATE conferencias c SET registrada_em=now() FROM devolucoes d WHERE d.id=c.devolucao_id AND d.canal='{ONSITE}' "
+                       "AND c.registrada_em IS NULL AND d.id = ANY(%s) RETURNING d.id", (ids,))
+    for x in feitas:
+        await evento(x["id"], u, "registrada no T-REX", {"em_lote": True})
+    return saida({"feitas": len(feitas)})
 
 
 async def saude(req: Request):
@@ -1600,6 +1709,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
     Route("/api/resumo", api_resumo), Route("/api/relatorio", api_relatorio),
     Route("/api/reclamacoes", api_reclamacoes), Route("/api/reembolsos", api_reembolsos), Route("/api/devolucoes.xlsx", api_excel),
+    Route("/api/t-rex.xlsx", api_trex), Route("/api/t-rex", api_trex_feito, methods=["POST"]),
     Mount("/static", StaticFiles(directory=BASE / "static")),
 ])
 app.add_middleware(Cabecalhos)

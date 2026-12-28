@@ -227,7 +227,17 @@ async function telaChegadas(canal) {
 // ---------- lista ----------
 const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
 const VAZIO = { compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Abra a devolução, copie os dados, registre no T-REX (C Return) e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Baixe a planilha, registre no T-REX (C Return) e marque aqui. Passe pelo menos uma vez por semana, sempre no mesmo dia.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+// uma passada: baixar a planilha, preencher o T-REX e marcar tudo de uma vez
+function passarTrex(lista) {
+  const prontas = lista.filter(d => d.estado).map(d => d.id), n = prontas.length;
+  let certeza = false;
+  const marcar = h('button', { class: 'botao', onclick: () => {
+    if (!certeza) { certeza = true; marcar.textContent = `Confirmar: ${n} ${n === 1 ? 'registrada' : 'registradas'} no T-REX`; return; }
+    com(marcar, 'Salvando', async () => { const x = await api('t-rex', { ids: prontas }); avisar(`${nDevolucoes(x.feitas)} ${x.feitas === 1 ? 'marcada' : 'marcadas'} como registrada${x.feitas === 1 ? '' : 's'}.`); telaLista('registrar', ''); });
+  } }, `Já registrei as ${n} conferidas`);
+  return h('div', { class: 'linha-botoes' }, h('a', { class: 'botao cheio', style: 'text-decoration:none', href: '/api/t-rex.xlsx', download: '' }, 'Baixar planilha do T-REX'), n > 0 && marcar);
+}
 async function telaLista(filtro, canal) {
   const vez = ++estado.vez;
   if (!VAZIO[filtro]) filtro = 'conferir';
@@ -250,7 +260,7 @@ async function telaLista(filtro, canal) {
           h('button', { 'aria-pressed': String(canal === c.canal), onclick: () => irLista(filtro, c.canal) }, c.canal || 'Todos os canais', h('span', {}, String(c.n))))),
         h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
           h('button', { 'aria-pressed': String(filtro === k), onclick: () => irLista(k, canal) }, t, h('span', {}, String(d.contagem[k]))))),
-        h('p', { class: 'suave' }, EXPLICA[filtro]),
+        h('p', { class: 'suave' }, EXPLICA[filtro]), filtro === 'registrar' && d.devolucoes.length > 0 && passarTrex(d.devolucoes),
         d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca nesta situação.' : VAZIO[filtro]));
       corpo.querySelectorAll('.abas').forEach(a => { const b = a.querySelector('[aria-pressed=true]'); if (b) a.scrollLeft = b.offsetLeft - a.offsetLeft - 20; });
     } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
@@ -472,7 +482,7 @@ async function telaDetalhe(id) {
 }
 function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   const d = r.devolucao, c = r.conferencia;
-  const f = { estado: c?.estado, causa: c?.causa, destino: c?.destino };
+  const f = { estado: c?.estado, causa: c?.causa, destino: c?.destino, lacre: c?.lacre || '', embalagem: c?.embalagem || '' };
   const pecas = d.nota?.pecas?.length ? d.nota.pecas.map(p => ({ codigo: p.codigo, nome: p.nome, quantidade: p.quantidade }))
     : d.itens.map(i => ({ codigo: i.sku, nome: i.nome, quantidade: i.quantidade, imagem: i.imagem }));
   const falta = pecas.map(p => (c?.faltando || []).find(x => x.codigo === p.codigo && x.nome === p.nome)?.quantidade || 0);
@@ -585,6 +595,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
         h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
         grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
         blocoCausa, blocoDestino,
+        d.canal === 'Amazon FBA Onsite' && [grupo('lacre', 'Lacre do produto (o T-REX pergunta)', r.opcoes.lacres, f.lacre, v => { f.lacre = v; }), grupo('embalagem', 'Embalagem do produto (o T-REX pergunta)', r.opcoes.embalagens, f.embalagem, v => { f.embalagem = v; })],
         h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar)))),
     !c && blocoRegistro,
     !semPacote && h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));

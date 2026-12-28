@@ -152,7 +152,7 @@ async def olist_get(caminho: str, params: dict | None = None, esperas: tuple[int
         if not (isinstance(d, dict) and d.get("erro")):
             return d
         if d.get("status") != 429 or espera is None:
-            raise CanalErro(f"erro {d.get('status') or d['erro']}")
+            raise CanalErro(f"erro {d.get('status') or d['erro']}" + (f" em {caminho.split('/')[1]}: {str(d.get('detalhe') or '')[:200]}" if d.get("status") == 400 else ""))
         await asyncio.sleep(espera)
 
 
