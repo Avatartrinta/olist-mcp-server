@@ -506,7 +506,7 @@ function notaPreenchida(n, id, resultado) {
     acao.replaceChildren(b);
   };
   if (n.impede.length) acao.append(h('p', { class: 'nota urgente' }, 'Esta nota não pode ser feita pelo app: ' + n.impede.join(' ')));
-  else if (!n.ligada) acao.append(h('p', { class: 'nota' }, 'Para o app transmitir, falta cadastrar a chave do Olist no Railway. Até lá, faça a nota no Olist.'));
+  else if (n.falta) acao.append(h('p', { class: 'nota' }, n.falta + ' Enquanto isso, faça a nota no Olist.'));
   else inicio();
   const linha = (a, b) => h('tr', {}, h('td', {}, a), h('td', { class: 'quebra', style: 'white-space:normal' }, b));
   const cfops = [...new Set(n.itens.map(i => i.cfop).filter(Boolean))].join(', ');

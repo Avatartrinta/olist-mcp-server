@@ -847,6 +847,31 @@ def avisos_da_conferencia(r: dict, c: dict) -> dict:
     return r
 
 
+async def chave_do_olist() -> str:
+    """Vazio quando a chave que cria notas é aceita e é da mesma empresa das notas de venda; senão, o problema."""
+    if not canais.OLIST_V2_TOKEN:
+        return "Falta cadastrar a chave do Olist no Railway."
+    try:
+        r = await canais.conferir_chave_v2()
+    except CanalErro:
+        return "O Olist não respondeu agora. Tente de novo em instantes."
+    if not r["aceita"]:
+        log("chave v2 do Olist recusada:", r["motivo"])
+        return "O Olist recusou a chave cadastrada no Railway."
+    # o CNPJ de quem vende vai dentro da chave de cada nota de venda
+    nosso = await sql("SELECT substr(nota->>'chave', 7, 14) AS cnpj, count(*) FROM devolucoes WHERE length(nota->>'chave')=44 GROUP BY 1 ORDER BY 2 DESC LIMIT 1", um=True)
+    mesma = bool(nosso) and nosso["cnpj"] == r["cnpj"]
+    log(f"chave v2 do Olist aceita: mesma empresa das vendas={mesma if nosso else 'sem nota para comparar'}, tabelas={r['tabelas']}, natureza de devolução na conta={r['natureza']}")
+    if nosso and not mesma:
+        return "A chave do Olist cadastrada no Railway é de outra empresa."
+    return ""
+
+
+async def conferir_chave():
+    with contextlib.suppress(Exception):
+        log("chave v2 do Olist:", await chave_do_olist() or "pronta")
+
+
 async def api_nota(req: Request):
     """Nota de devolução preenchida a partir da venda, só para conferir. Nada é criado no Olist."""
     await usuario(req)
@@ -856,7 +881,7 @@ async def api_nota(req: Request):
         r = await canais.rascunho_devolucao(d["nota"]["id"], c["faltando"])
     except CanalErro:
         raise Recusa("O Olist não respondeu agora. Tente de novo em instantes.", 502) from None
-    return saida({**avisos_da_conferencia(r, c), "ligada": bool(canais.OLIST_V2_TOKEN)})
+    return saida({**avisos_da_conferencia(r, c), "falta": await chave_do_olist()})
 
 
 async def api_transmitir(req: Request):
@@ -866,8 +891,9 @@ async def api_transmitir(req: Request):
     if b.get("confirmo") is not True:
         raise Recusa("Confirme a nota antes de transmitir.")
     c = await nota_possivel(d)
-    if not canais.OLIST_V2_TOKEN:
-        raise Recusa("Falta cadastrar a chave do Olist no Railway para o app criar a nota.")
+    problema = await chave_do_olist()
+    if problema:
+        raise Recusa(problema, 409)
     antes = await sql("SELECT nota_id FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
     nd = await sql(f"SELECT nd.numero FROM devolucoes d {NOTA_DEVOLUCAO} WHERE d.id=%s AND nd.numero IS NOT NULL", (d["id"],), um=True)
     if nd and not (antes and antes["nota_id"]):
@@ -1185,14 +1211,14 @@ async def vida(app):
     async with pool.connection() as con:
         await con.execute(ESQUEMA)
     await sql("DELETE FROM sessoes WHERE expira < now()")
-    leitura = asyncio.create_task(conferir_leitura())
+    leitura, chave = asyncio.create_task(conferir_leitura()), asyncio.create_task(conferir_chave())
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
     finally:
-        for t in [*tarefas, leitura]:
+        for t in [*tarefas, leitura, chave]:
             t.cancel()
         await pool.close()
 
