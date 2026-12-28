@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import csv
 import datetime
 import hashlib
 import hmac
@@ -25,6 +24,10 @@ import uvicorn
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -57,6 +60,10 @@ CAUSAS = {
 }
 ONSITE, AMAZON_PROPRIO = "Amazon FBA Onsite", "Amazon envio próprio"
 CANAIS_AVULSOS = [ONSITE, AMAZON_PROPRIO, "Shopee", "Mercado Livre", "TikTok Shop", "Shein", "Magalu", "Outro"]
+ETAPAS = {"caminho": "A caminho", "chegou": "Entregue na Pliar", "responder": "Responder no canal", "analise": "Em análise pelo canal",
+          "armazem": "Vai para o armazém do canal", "sem_retorno": "Produto não volta"}
+CONTESTACOES = {"nao": "Não contestamos", "aberta": "Contestamos, aguardando resposta", "ganha": "Contestamos e deu certo", "perdida": "Contestamos e não deu certo"}
+BRT = datetime.timezone(datetime.timedelta(hours=-3))
 DESTINOS = {"venda": "Volta para venda", "analise": "Vai para análise", "descarte": "Descarte", "nada": "Nada entrou"}
 TIPOS_MIDIA = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
@@ -91,6 +98,13 @@ CREATE TABLE IF NOT EXISTS midias (
   id uuid PRIMARY KEY, devolucao_id int NOT NULL REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   arquivo text NOT NULL, mime text NOT NULL, tamanho bigint NOT NULL, criada_em timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS midias_devolucao ON midias (devolucao_id);
+CREATE TABLE IF NOT EXISTS resultados (
+  devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
+  contestacao text NOT NULL, feito text NOT NULL DEFAULT '', recuperado numeric(12,2) NOT NULL DEFAULT 0,
+  alterado_em timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS notas_devolucao (
+  id bigint PRIMARY KEY, numero text NOT NULL, situacao text NOT NULL, emitida_em date, valor numeric(12,2) NOT NULL DEFAULT 0,
+  venda_chave text NOT NULL, pedido text NOT NULL);
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -207,9 +221,25 @@ async def sincronizar_ml() -> int:
     return n
 
 
-async def testar_olist() -> int:
-    """O Olist só é consultado na hora da busca; esta leitura mostra na tela se a ligação caiu."""
-    return len((await canais.olist_get("/notas", {"limit": 1})).get("itens") or [])
+async def sincronizar_olist() -> int:
+    """Notas de devolução já emitidas no Olist, ligadas ao pedido da venda que elas referenciam."""
+    hoje = datetime.datetime.now(BRT).date()
+    tem = {r["id"] for r in await sql("SELECT id FROM notas_devolucao")}
+    completo = await sql("SELECT 1 FROM sincronizacao WHERE canal='notas de devolução'", um=True)
+    n = 0
+    for dias in range(0, 20 if completo else DIAS_HISTORICO, 10):
+        fim = hoje - datetime.timedelta(days=dias)
+        for x in await canais.notas_de_devolucao(fim - datetime.timedelta(days=9), fim):
+            n += 1
+            if x["id"] in tem:
+                await sql("UPDATE notas_devolucao SET numero=%s, situacao=%s, valor=%s WHERE id=%s", (x["numero"], x["situacao"], x["valor"], x["id"]))
+                continue
+            chave, pedido = await canais.venda_da_devolucao(x["id"])
+            await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                      "ON CONFLICT (id) DO NOTHING", (x["id"], x["numero"], x["situacao"], x["emitida_em"], x["valor"], chave, pedido))
+    # só depois de ler o histórico inteiro sem erro as próximas leituras olham apenas os últimos dias
+    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES ('notas de devolução', now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()")
+    return n
 
 
 async def ciclo(cliente: canais.ClienteMCP, funcao):
@@ -370,13 +400,17 @@ FILTROS = {
     "conferidas": "c.devolucao_id IS NOT NULL",
 }
 JUNCAO = "FROM devolucoes d LEFT JOIN conferencias c ON c.devolucao_id=d.id LEFT JOIN usuarios u ON u.id=c.usuario_id"
+# nota de devolução da venda; a cancelada não conta e, se houver mais de uma, vale a última
+NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em, n.valor FROM notas_devolucao n WHERE n.situacao <> '3' AND "
+                  "((n.pedido <> '' AND (n.pedido = d.pedido OR n.pedido = ANY(d.codigos))) OR (n.venda_chave <> '' AND n.venda_chave = d.nota->>'chave')) "
+                  "ORDER BY n.id DESC LIMIT 1) nd ON true")
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
            "d.afeta_reputacao, d.criada_em, d.itens, d.manual, c.estado, c.recebida_em, u.nome AS conferida_por")
 
 
 def saida(d, codigo: int = 200) -> Response:
     def conv(v):
-        if isinstance(v, datetime.datetime):
+        if isinstance(v, datetime.date):
             return v.isoformat()
         return str(v) if isinstance(v, uuid.UUID) else float(v)
     return Response(json.dumps(d, default=conv, ensure_ascii=False), codigo, media_type="application/json")
@@ -510,7 +544,7 @@ def sugestao(d: dict, c: dict | None) -> dict | None:
         return {"tipo": "contestar", "texto": "O comprador alegou um problema que não apareceu na conferência. Conteste com as fotos."}
     if d["afeta_reputacao"]:
         return {"tipo": "contestar", "texto": "Produto perfeito, mas a reputação foi afetada. Peça ao Mercado Livre para retirar o impacto."}
-    return {"tipo": "aceitar", "texto": "Nada a contestar. Falta emitir a nota de devolução no Olist."}
+    return {"tipo": "aceitar", "texto": "Nada a contestar."}
 
 
 async def api_detalhe(req: Request):
@@ -523,9 +557,13 @@ async def api_detalhe(req: Request):
             d["nota"] = nota
     c = await sql("SELECT c.*, u.nome AS conferida_por FROM conferencias c JOIN usuarios u ON u.id=c.usuario_id WHERE devolucao_id=%s", (d["id"],), um=True)
     m = await sql("SELECT id, mime FROM midias WHERE devolucao_id=%s ORDER BY criada_em", (d["id"],))
+    res = await sql("SELECT r.contestacao, r.feito, r.recuperado, r.alterado_em, u.nome AS por FROM resultados r JOIN usuarios u ON u.id=r.usuario_id WHERE devolucao_id=%s", (d["id"],), um=True)
+    nd = await sql(f"SELECT nd.* FROM devolucoes d {NOTA_DEVOLUCAO} WHERE d.id=%s AND nd.numero IS NOT NULL", (d["id"],), um=True)
+    if nd:
+        nd["situacao"] = canais.SITUACAO_NOTA.get(nd["situacao"], nd["situacao"])
     d.pop("codigos")
-    return saida({"devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c),
-                  "opcoes": {"estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS}})
+    return saida({"devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c), "resultado": res, "nota_devolucao": nd,
+                  "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS}})
 
 
 async def api_conferir(req: Request):
@@ -561,6 +599,54 @@ async def api_registrar(req: Request):
         raise Recusa("Conclua a conferência antes.")
     await evento(d["id"], u, "registrada no C Return" if feito else "registro no C Return desfeito")
     return await api_detalhe(req)
+
+
+def ler_valor(texto: str) -> float:
+    """Lê 29,90, 29.90, 1.234,56 e 1.234 como a pessoa escreveria no Brasil."""
+    t = texto.replace("R$", "").strip()
+    if "," in t or re.fullmatch(r"\d{1,3}(\.\d{3})+", t):
+        t = t.replace(".", "").replace(",", ".")
+    if not re.fullmatch(r"\d{1,5}(\.\d{1,2})?", t):
+        raise Recusa("Valor recuperado inválido. Escreva como 29,90.")
+    return float(t)
+
+
+async def api_resultado(req: Request):
+    """O que foi feito com a devolução e se deu certo. Só registra: nada é enviado ao canal."""
+    u = await usuario(req)
+    d, b = await achar(req), await corpo(req)
+    if b.get("contestacao") not in CONTESTACOES:
+        raise Recusa("Marque se houve contestação.")
+    recuperado = ler_valor(str(b.get("recuperado") or "0"))
+    feito = str(b.get("feito") or "").strip()[:2000]
+    await sql("INSERT INTO resultados (devolucao_id, usuario_id, contestacao, feito, recuperado) VALUES (%s,%s,%s,%s,%s) "
+              "ON CONFLICT (devolucao_id) DO UPDATE SET usuario_id=EXCLUDED.usuario_id, contestacao=EXCLUDED.contestacao, "
+              "feito=EXCLUDED.feito, recuperado=EXCLUDED.recuperado, alterado_em=now()", (d["id"], u["id"], b["contestacao"], feito, recuperado))
+    motivo = str(b.get("motivo") or "").strip()[:200]
+    if d["manual"] and motivo:
+        await sql("UPDATE devolucoes SET motivo=%s WHERE id=%s", (motivo, d["id"]))
+    await evento(d["id"], u, "resultado", {"contestacao": b["contestacao"], "feito": feito, "recuperado": recuperado})
+    return await api_detalhe(req)
+
+
+async def api_nota(req: Request):
+    """Nota de devolução preenchida a partir da venda, só para conferir. Nada é criado no Olist."""
+    await usuario(req)
+    d = await achar(req)
+    c = await sql("SELECT estado, faltando FROM conferencias WHERE devolucao_id=%s", (d["id"],), um=True)
+    if not c:
+        raise Recusa("Conclua a conferência antes.")
+    if c["estado"] == "vazio":
+        raise Recusa("O pacote veio vazio: nenhuma mercadoria voltou, então não há o que lançar na nota de devolução.")
+    if not (d["nota"] or {}).get("id"):
+        raise Recusa("A nota de venda deste pedido não está no Olist. No FBA Classic, quem emite é a Amazon.")
+    try:
+        r = await canais.rascunho_devolucao(d["nota"]["id"], c["faltando"])
+    except CanalErro:
+        raise Recusa("O Olist não respondeu agora. Tente de novo em instantes.", 502) from None
+    if c["estado"] in ("trocado", "errado"):
+        r["avisos"].append("O produto que chegou não é o vendido, ou veio usado. Confira se esta nota deve mesmo ser emitida.")
+    return saida(r)
 
 
 def tipo_real(inicio: bytes) -> str | None:
@@ -670,26 +756,107 @@ async def api_resumo(req: Request):
     })
 
 
-async def api_csv(req: Request):
+def pendencias(x: dict) -> str:
+    """O que ainda falta fazer numa devolução já conferida."""
+    if not x["estado"]:
+        return "Conferir" if x["etapa"] == "chegou" else ""
+    falta = []
+    if x["canal"] == ONSITE and not x["registrada_em"]:
+        falta.append("Registrar no C Return")
+    if x["estado"] != "vazio" and (x["nota"] or {}).get("id"):
+        if not x["nd_numero"]:
+            falta.append("Emitir nota de devolução")
+        elif x["nd_situacao"] in ("1", "5"):
+            falta.append("Autorizar nota de devolução")
+    if not x["contestacao"]:
+        falta.append("Registrar resultado")
+    elif x["contestacao"] == "aberta":
+        falta.append("Aguardar contestação")
+    return ", ".join(falta) or "Nada"
+
+
+def montar_excel(linhas: list[dict]) -> bytes:
+    dia = lambda v: v.astimezone(BRT).replace(tzinfo=None) if v else None  # noqa: E731
+    lista = lambda itens: ", ".join(f"{i['quantidade']:g}x {i['nome']}" for i in itens or [])  # noqa: E731
+    simnao = {"nao": "Não contestada", "aberta": "Aguardando", "ganha": "Sim", "perdida": "Não"}
+    data, real = "dd/mm/yyyy", "R$ #,##0.00"
+    colunas = [
+        ("Canal", 20, None, lambda x: x["canal"]), ("Pedido", 24, None, lambda x: x["pedido"]),
+        ("Aberta em", 12, data, lambda x: dia(x["criada_em"])), ("Produtos", 50, None, lambda x: lista(x["itens"])),
+        ("Valor da devolução", 14, real, lambda x: float(x["valor"])),
+        ("Motivo", 28, None, lambda x: x["motivo"]), ("Texto do comprador", 45, None, lambda x: x["texto_comprador"]),
+        ("Onde está", 24, None, lambda x: ETAPAS.get(x["etapa"], x["etapa"])), ("Prazo", 12, data, lambda x: dia(x["prazo"])),
+        ("Recebida em", 12, data, lambda x: dia(x["recebida_em"])), ("Conferida por", 16, None, lambda x: x["por"]),
+        ("Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
+        ("Peças faltando", 30, None, lambda x: lista(x["faltando"])), ("Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
+        ("Observação", 40, None, lambda x: x["observacao"]), ("Fotos e vídeos", 10, "0", lambda x: x["fotos"]),
+        ("O que foi feito", 45, None, lambda x: x["feito"]), ("Contestação", 32, None, lambda x: CONTESTACOES.get(x["contestacao"])),
+        ("Deu certo?", 16, None, lambda x: simnao.get(x["contestacao"])),
+        ("Valor recuperado", 14, real, lambda x: float(x["recuperado"]) if x["contestacao"] else None),
+        ("Nota de venda", 12, None, lambda x: (x["nota"] or {}).get("numero")), ("Nota de devolução", 12, None, lambda x: x["nd_numero"]),
+        ("Situação da nota de devolução", 18, None, lambda x: canais.SITUACAO_NOTA.get(x["nd_situacao"])),
+        ("Nota de devolução em", 12, data, lambda x: x["nd_em"]),
+        ("Registrada no C Return", 14, data, lambda x: dia(x["registrada_em"])), ("O que falta", 45, None, pendencias),
+        ("Rastreio", 24, None, lambda x: x["rastreio"]),
+    ]
+    livro = Workbook()
+    aba = livro.active
+    aba.title = "Devoluções"
+
+    def por(aba, linha, coluna, valor, formato=None):
+        cel = aba.cell(linha, coluna)
+        if isinstance(valor, str):
+            # texto do comprador que começa com = viraria fórmula; caracteres de controle quebram o arquivo
+            cel.value = ILLEGAL_CHARACTERS_RE.sub("", valor)[:32000] or None
+            if cel.value:
+                cel.data_type = "s"
+        else:
+            cel.value = valor
+        if formato:
+            cel.number_format = formato
+
+    def cabecalho(aba, nomes, larguras):
+        for k, (nome, larg) in enumerate(zip(nomes, larguras), 1):
+            cel = aba.cell(1, k, nome)
+            cel.font, cel.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="17493C")
+            cel.alignment = Alignment(wrap_text=True, vertical="center")
+            aba.column_dimensions[get_column_letter(k)].width = larg
+        aba.row_dimensions[1].height = 32
+
+    cabecalho(aba, [c[0] for c in colunas], [c[1] for c in colunas])
+    for i, x in enumerate(linhas, 2):
+        for k, (_, _, formato, valor) in enumerate(colunas, 1):
+            por(aba, i, k, valor(x), formato)
+    aba.freeze_panes = "C2"
+    aba.auto_filter.ref = f"A1:{get_column_letter(len(colunas))}{len(linhas) + 1}"
+
+    resumo = livro.create_sheet("Resumo por motivo")
+    cabecalho(resumo, ["Motivo", "Devoluções", "Valor das devoluções", "Conferidas", "Contestações que deram certo", "Valor recuperado"], [40, 13, 18, 13, 18, 18])
+    grupos: dict[str, list] = {}
+    for x in linhas:
+        g = grupos.setdefault(x["motivo"] or "Sem motivo", [0, 0.0, 0, 0, 0.0])
+        g[0] += 1
+        g[1] += float(x["valor"])
+        g[2] += bool(x["estado"])
+        g[3] += x["contestacao"] == "ganha"
+        g[4] += float(x["recuperado"] or 0)
+    for i, (motivo, g) in enumerate(sorted(grupos.items(), key=lambda p: -p[1][0]), 2):
+        for k, (valor, formato) in enumerate(zip([motivo, *g], [None, "0", real, "0", "0", real]), 1):
+            por(resumo, i, k, valor, formato)
+    resumo.freeze_panes = "A2"
+    s = io.BytesIO()
+    livro.save(s)
+    return s.getvalue()
+
+
+async def api_excel(req: Request):
     await usuario(req)
     linhas = await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, u.nome AS por, "
-                       f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO} ORDER BY d.criada_em DESC")
-    s = io.StringIO()
-    w = csv.writer(s, delimiter=";")
-    w.writerow(["Canal", "Pedido", "Rastreio", "Aberta em", "Motivo", "Texto do comprador", "Produtos", "Valor", "Situação no canal", "Prazo",
-                "Nota de venda", "Recebida em", "Conferida por", "Estado", "Causa", "Destino", "Peças faltando", "Observação", "Fotos e vídeos", "Registrada no C Return"])
-    brt = datetime.timezone(datetime.timedelta(hours=-3))
-    dt = lambda v: v.astimezone(brt).strftime("%d/%m/%Y %H:%M") if v else ""  # noqa: E731
-    # texto de comprador que começa com = + - @ viraria fórmula no Excel
-    seguro = lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@\t" and v else v  # noqa: E731
-    for x in linhas:
-        w.writerow([seguro(v) for v in [
-            x["canal"], x["pedido"], x["rastreio"], dt(x["criada_em"]), x["motivo"], x["texto_comprador"],
-            ", ".join(f"{i['quantidade']}x {i['nome']}" for i in x["itens"]), str(x["valor"]).replace(".", ","), x["situacao_canal"], dt(x["prazo"]),
-            (x["nota"] or {}).get("numero", ""), dt(x["recebida_em"]), x["por"] or "", ESTADOS.get(x["estado"], ""), CAUSAS.get(x["causa"], ""),
-            DESTINOS.get(x["destino"], ""), ", ".join(f"{i['quantidade']}x {i['nome']}" for i in x["faltando"] or []), x["observacao"] or "", x["fotos"], dt(x["registrada_em"])]])
-    return Response("\ufeff" + s.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="devolucoes.csv"'})
+                       f"r.contestacao, r.feito, r.recuperado, nd.numero AS nd_numero, nd.situacao AS nd_situacao, nd.emitida_em AS nd_em, "
+                       f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO} ORDER BY d.criada_em DESC")
+    nome = f"devolucoes-{datetime.datetime.now(BRT):%Y-%m-%d}.xlsx"
+    return Response(await asyncio.to_thread(montar_excel, linhas), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"', "Cache-Control": "no-store"})
 
 
 async def saude(req: Request):
@@ -734,7 +901,7 @@ async def vida(app):
     await sql("DELETE FROM sessoes WHERE expira < now()")
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
-               asyncio.create_task(ciclo(canais.olist, testar_olist))] if SINCRONIZAR else []
+               asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
     finally:
@@ -750,8 +917,9 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/fotos", api_fotos),
+    Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
-    Route("/api/resumo", api_resumo), Route("/api/devolucoes.csv", api_csv),
+    Route("/api/resumo", api_resumo), Route("/api/devolucoes.xlsx", api_excel),
     Mount("/static", StaticFiles(directory=BASE / "static")),
 ])
 app.add_middleware(Cabecalhos)

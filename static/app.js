@@ -224,7 +224,7 @@ async function telaDetalhe(id) {
   try { r = await api('devolucoes/' + id); } catch (e) { if (vez === estado.vez) moldura('receber', h('p', { class: 'nota urgente' }, e.message)); return; }
   if (vez === estado.vez) desenharDetalhe(r);
 }
-function desenharDetalhe(r) {
+function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   const d = r.devolucao, c = r.conferencia;
   const f = { estado: c?.estado, causa: c?.causa, destino: c?.destino };
   const pecas = d.nota?.pecas?.length ? d.nota.pecas.map(p => ({ codigo: p.codigo, nome: p.nome, quantidade: p.quantidade }))
@@ -263,12 +263,19 @@ function desenharDetalhe(r) {
     if (f.estado !== 'perfeito' && !fotos.children.length) { avisar('Tire pelo menos uma foto do problema antes de concluir.'); fotos.parentNode.scrollIntoView({ behavior: 'smooth' }); return; }
     com(salvar, 'Salvando', async () => {
       const n = await api(`devolucoes/${d.id}/conferir`, { ...f, observacao: obs.value, faltando: pecas.map((p, i) => ({ codigo: p.codigo, nome: p.nome, quantidade: falta[i] })).filter(p => p.quantidade) });
-      avisar('Conferência salva.'); desenharDetalhe(n); scrollTo(0, 0);
+      avisar('Conferência salva.'); desenharDetalhe(n, resultado); scrollTo(0, 0);
     });
   };
   const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
   const registro = c && d.canal === 'Amazon FBA Onsite' && h('button', { class: 'botao', style: 'margin-top:.6rem', onclick: () => com(registro, 'Salvando', async () => {
-    desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em })); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no C Return');
+    desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em }), resultado); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no C Return');
+  const blocoNota = h('div', {}, r.nota_devolucao
+    ? h('p', {}, h('span', { class: 'forte' }, `Nota ${r.nota_devolucao.numero}`), ` · ${r.nota_devolucao.situacao} · ${reais(r.nota_devolucao.valor)}`)
+    : h('p', { class: 'suave' }, c ? 'Ainda não há nota de devolução deste pedido no Olist.' : 'Aparece aqui depois da conferência.'));
+  if (c && !r.nota_devolucao && c.estado !== 'vazio') {
+    const ver = h('button', { class: 'botao', onclick: () => com(ver, 'Montando', async () => { blocoNota.replaceChildren(notaPreenchida(await api(`devolucoes/${d.id}/nota`))); }) }, 'Ver nota preenchida');
+    blocoNota.append(ver);
+  }
   moldura('receber',
     h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'receber') }, 'Voltar')),
     r.sugestao && h('div', { class: 'nota ' + ({ contestar: 'urgente', registrar: '' }[r.sugestao.tipo] ?? 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
@@ -303,7 +310,37 @@ function desenharDetalhe(r) {
         h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
         grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
         blocoCausa, blocoDestino,
-        h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))));
+        h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))),
+    h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
+}
+function notaPreenchida(n) {
+  const linha = (a, b) => h('tr', {}, h('td', {}, a), h('td', { class: 'quebra', style: 'white-space:normal' }, b));
+  const cfops = [...new Set(n.itens.map(i => i.cfop).filter(Boolean))].join(', ');
+  return h('div', {},
+    h('p', { class: 'nota' }, 'Só para conferir: esta nota ainda não existe no Olist.'),
+    n.avisos.map(a => h('p', { class: 'nota urgente' }, a)),
+    h('table', {}, h('tbody', {}, linha('Natureza', n.natureza), linha('CFOP', cfops || 'Confirmar'), linha('Finalidade', n.finalidade), linha('Cliente', `O mesmo da nota ${n.venda.numero}`),
+      linha('Nota de venda', `${n.venda.numero}, de ${n.venda.data.split('-').reverse().join('/')}`), linha('Chave da venda', n.venda.chave), linha('Frete', n.frete))),
+    h('h3', {}, 'Produtos'),
+    h('table', {}, h('tbody', {}, n.itens.map(i => h('tr', {}, h('td', { class: 'quebra' }, `${i.quantidade}x ${i.nome}`, h('div', { class: 'suave' }, `${i.codigo} · NCM ${i.ncm}`)), h('td', {}, reais(i.total)))),
+      n.desconto > 0 && linha('Desconto', '− ' + reais(n.desconto)), h('tr', {}, h('td', { class: 'forte' }, 'Total da nota'), h('td', { class: 'forte' }, reais(n.total))))));
+}
+function blocoResultado(r) {
+  const d = r.devolucao, x = r.resultado, f = { contestacao: x?.contestacao };
+  const feito = h('textarea', { id: 'feito', rows: 3, maxlength: 2000, placeholder: 'Ex.: contestei no SAFE-T com 3 fotos' }); feito.value = x?.feito || '';
+  const valor = h('input', { id: 'recuperado', inputmode: 'decimal', placeholder: '0,00', autocomplete: 'off', value: x && Number(x.recuperado) ? Number(x.recuperado).toFixed(2).replace('.', ',') : '' });
+  const motivo = d.manual && h('input', { id: 'motivo', maxlength: 200, value: /^(Motivo não veio|Pacote sem pedido)/.test(d.motivo) ? '' : d.motivo, placeholder: 'Ex.: arrependimento, defeito' });
+  const b = h('button', { class: 'botao cheio' }, 'Salvar resultado');
+  b.onclick = () => {
+    if (!f.contestacao) { avisar('Marque se houve contestação.'); return; }
+    com(b, 'Salvando', async () => { const n = await api(`devolucoes/${d.id}/resultado`, { ...f, feito: feito.value, recuperado: valor.value, motivo: motivo ? motivo.value : '' }); avisar('Resultado salvo.'); bloco.replaceWith(blocoResultado(n)); });
+  };
+  const bloco = h('section', { class: 'cartao' }, h('h2', {}, 'O que foi feito e se deu certo'),
+    x && h('p', { class: 'suave' }, `Registrado por ${x.por} em ${hora(x.alterado_em)}`),
+    motivo && h('div', {}, h('label', { for: 'motivo' }, 'Motivo da devolução, se souber'), motivo),
+    grupo('contestacao', 'Contestação', r.opcoes.contestacoes, f.contestacao, v => { f.contestacao = v; }),
+    h('label', { for: 'feito' }, 'O que foi feito'), feito, h('label', { for: 'recuperado' }, 'Valor recuperado (R$)'), valor, h('div', { style: 'margin-top:1rem' }, b));
+  return bloco;
 }
 
 // ---------- base de imagens ----------
@@ -360,7 +397,7 @@ async function telaDados() {
   const tab = (titulo, linhas, vazio) => h('section', { class: 'cartao' }, h('h2', {}, titulo), linhas.length ? h('table', {}, h('tbody', {}, linhas.map(l =>
     h('tr', {}, h('td', { class: 'quebra' }, l.nome), h('td', {}, h('span', { class: 'forte' }, String(l.total)), h('span', { class: 'suave' }, ' · ' + reais(l.valor))))))) : h('p', { class: 'suave' }, vazio));
   moldura('dados',
-    h('div', { class: 'linha', style: 'flex-wrap:wrap;margin-bottom:1rem;align-items:center' }, h('h1', {}, `${r.total} devoluções em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.csv', download: 'devolucoes.csv' }, 'Baixar planilha')),
+    h('div', { class: 'linha', style: 'flex-wrap:wrap;margin-bottom:1rem;align-items:center' }, h('h1', {}, `${r.total} devoluções em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.xlsx', download: '' }, 'Baixar Excel')),
     h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaDados(); } }, `${n} dias`))),
     h('div', { class: 'lista' }, tab('Por canal', r.canal, 'Sem devoluções no período.'), tab('Por motivo', r.motivo, 'Sem devoluções no período.'), tab('Por causa real', r.causa, 'Aparece depois das primeiras conferências.'), tab('Por produto', r.produto, 'Sem devoluções no período.')));
 }

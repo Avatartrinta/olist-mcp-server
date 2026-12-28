@@ -290,3 +290,77 @@ async def nota_de_venda(pedido: str) -> dict | None:
         "pecas": [{"codigo": i.get("codigo") or "", "nome": i.get("descricao") or "",
                    "quantidade": i.get("quantidade") or 1} for i in n.get("itens") or []],
     }
+
+
+# ---------- notas de devolução ----------
+# Padrão das notas já emitidas pela PLIAR no Olist: entrada, finalidade 4, sem frete, mesmo cliente, itens, preços e
+# desconto da nota de venda, que vai referenciada nas observações.
+
+NATUREZA_DEVOLUCAO = "Devolução de venda de mercadorias de terceiros"
+SITUACAO_NOTA = {"1": "Pendente", "2": "Emitida", "3": "Cancelada", "4": "Aguardando a Sefaz", "5": "Rejeitada", "6": "Autorizada",
+                 "7": "Autorizada", "8": "Registrada", "9": "Aguardando a Sefaz", "10": "Denegada"}
+
+
+async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date) -> list[dict]:
+    """Notas de devolução de venda do período. Janelas longas dão timeout no Olist: usar até 10 dias."""
+    achadas, pular = [], 0
+    while True:
+        r = await olist_get("/notas", {"tipo": "E", "dataInicial": inicio.isoformat(), "dataFinal": fim.isoformat(), "limit": 40, "offset": pular})
+        itens = r.get("itens") or []
+        achadas += [{"id": n["id"], "numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""),
+                     "emitida_em": n.get("dataEmissao") or None, "valor": n.get("valor") or 0}
+                    for n in itens if (n.get("origem") or {}).get("tipo") == "devolucao"]
+        pular += 40
+        if len(itens) < 40:
+            return achadas
+
+
+async def venda_da_devolucao(id_nota: int) -> tuple[str, str]:
+    """Chave da nota de venda referenciada e o número do pedido dela."""
+    obs = (await olist_get(f"/notas/{id_nota}")).get("observacoes") or ""
+    chave = re.search(r"(?<!\d)\d{44}(?!\d)", obs)
+    if not chave:
+        return "", ""
+    numero = int(chave[0][25:34])  # posições do número dentro da chave da NF-e
+    r = await olist_get("/notas", {"tipo": "S", "numero": numero, "limit": 5})
+    venda = next((n for n in r.get("itens") or [] if n.get("chaveAcesso") == chave[0]), {})
+    return chave[0], str((venda.get("ecommerce") or {}).get("numeroPedidoEcommerce") or "")
+
+
+async def rascunho_devolucao(id_venda: int, faltando: list[dict]) -> dict:
+    """Monta a nota de devolução a partir da nota de venda. Não cria nada no Olist e não devolve dados do comprador."""
+    v = await olist_get(f"/notas/{id_venda}")
+    falta = {}
+    for f in faltando:
+        falta[f["codigo"], f["nome"]] = falta.get((f["codigo"], f["nome"]), 0) + f["quantidade"]
+    itens, avisos = [], []
+    for i in v.get("itens") or []:
+        chave = (i.get("codigo") or "", i.get("descricao") or "")
+        vendida = float(i.get("quantidade") or 0)
+        tirar = min(vendida, falta.get(chave, 0))
+        if tirar:
+            falta[chave] -= tirar
+        if vendida - tirar <= 0:
+            continue
+        cfop = str(i.get("cfop") or "")
+        itens.append({"codigo": chave[0], "nome": chave[1], "ncm": i.get("ncm") or "", "quantidade": vendida - tirar,
+                      "valor_unitario": float(i.get("valorUnitario") or 0), "total": round((vendida - tirar) * float(i.get("valorUnitario") or 0), 2),
+                      "cfop": {"6": "2202", "5": "1202"}.get(cfop[:1], "")})
+        if cfop[:1] == "5":
+            avisos.append("Venda dentro de Santa Catarina: o CFOP seria 1202. Confirme com o contador, porque não achei nota de devolução desse tipo já emitida.")
+        elif cfop not in ("6108", "6102"):
+            avisos.append(f"A venda saiu com CFOP {cfop or 'vazio'}, fora do padrão. Confirme com o contador.")
+    if any(n > 0 for n in falta.values()):
+        avisos.append("Uma peça marcada como faltando não foi encontrada na nota de venda. Confira as quantidades.")
+    produtos = round(sum(i["total"] for i in itens), 2)
+    vendidos = float(v.get("valorProdutos") or 0)
+    desconto = round(float(v.get("valorDesconto") or 0) * (produtos / vendidos if vendidos else 0), 2)
+    if vendidos and produtos < vendidos:
+        avisos.append("Devolução parcial: entram só as peças que voltaram, com o desconto proporcional.")
+    if float(v.get("valorFrete") or 0) or float(v.get("valorOutras") or 0):
+        avisos.append("A venda cobrou frete ou outras despesas, que não entram aqui. Confirme com o contador.")
+    if str(v.get("situacao")) not in ("6", "7"):
+        avisos.append("A nota de venda não está autorizada, então não dá para referenciar.")
+    return {"natureza": NATUREZA_DEVOLUCAO, "finalidade": "Devolução de mercadoria (4)", "frete": "Sem frete",
+            "venda": {"numero": str(v.get("numero") or ""), "data": v.get("dataEmissao"), "chave": v.get("chaveAcesso") or ""},
+            "itens": itens, "produtos": produtos, "desconto": desconto, "total": round(produtos - desconto, 2), "avisos": list(dict.fromkeys(avisos))}
