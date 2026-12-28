@@ -18,7 +18,7 @@ h1,h2,h3{font-family:Poppins,sans-serif;font-weight:600;color:var(--marca)}h1{fo
 .menu button[aria-current=page]{color:var(--marca);background:var(--pessego-claro);font-weight:600}
 .menu .principal .icone{background:var(--marca);color:#fff;border-radius:9px;padding:5px;width:34px;height:30px}
 .so-cel{background:none;border:0;min-width:44px;min-height:44px;color:var(--marca)}
-@media(max-width:899px){.menu button:nth-last-child(-n+2){display:none}}
+@media(max-width:899px){.menu button:nth-last-child(-n+3){display:none}}
 main{max-width:1160px;margin:0 auto;padding:.6rem 1rem calc(6rem + env(safe-area-inset-bottom))}
 @media(min-width:900px){#app:has(.menu){display:grid;grid-template-columns:224px minmax(0,1fr);grid-template-rows:auto 1fr;min-height:100vh}
 .topo{grid-column:1;padding:1.4rem 1.2rem 1rem}.so-cel{display:none}.marca{flex-direction:column;align-items:flex-start;gap:.4rem}.logo{width:104px}
@@ -133,7 +133,7 @@ label.botao:focus-within{outline:3px solid var(--pessego);outline-offset:2px}
 .ler label.botao{display:flex;align-items:center;justify-content:center;position:relative}
 .ler form{grid-column:1/-1}
 .ler .botao{margin:0}
-@media(min-width:900px){.filtros.seis{grid-template-columns:repeat(3,1fr)}}
+@media(min-width:900px){.filtros.seis{grid-template-columns:repeat(4,1fr)}.filtros.seis>div:first-child{grid-column:auto}}
 .relatorio td,.relatorio th{text-align:left;white-space:normal;padding:.6rem .7rem;font-size:.92rem}.relatorio td a{color:var(--marca);font-weight:600}
 .relatorio .numero{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(min-width:900px){.rolagem{overflow-x:auto;background:var(--papel);border:1px solid var(--linha);border-radius:12px}

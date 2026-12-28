@@ -72,6 +72,7 @@ function telaEntrar() {
 }
 
 const DESENHOS = {
+  casos: 'M4 5h16v11H9l-5 4zM12 8v3M12 13.2v.01',
   painel: 'M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z', lista: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
   receber: 'M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 8v8M12 8v8M16 8v8',
   chegadas: 'M3 6h11v10H3zM14 10h4l3 3v3h-7zM7 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM17 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4z', fotos: 'M4 8h3l2-3h6l2 3h3v11H4zM12 16.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', dados: 'M5 20V11M12 20V4M19 20v-6', conta: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5',
@@ -88,23 +89,33 @@ function moldura(aba, ...conteudo) {
   const bt = (id, texto) => h('button', { 'aria-current': aba === id ? 'page' : null, class: id === 'receber' ? 'principal' : null, onclick: () => { location.hash = id; } }, icone(id), h('span', {}, texto));
   app.replaceChildren(
     h('header', { class: 'topo' }, h('button', { class: 'marca', 'aria-label': 'PLIAR, ir para o painel', onclick: () => { location.hash = 'painel'; } }, logo(), h('span', {}, 'Devoluções')),
-      h('div', {}, [['fotos', 'Fotos'], ['conta', 'Conta']].map(([id, t]) => h('button', { class: 'so-cel', 'aria-label': t, 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, icone(id))))),
-    h('nav', { class: 'menu', 'aria-label': 'Menu' }, bt('painel', 'Painel'), bt('chegadas', 'Chegadas'), bt('receber', 'Receber'), bt('lista', 'Devoluções'), bt('dados', 'Relatório'), bt('fotos', 'Fotos'), bt('conta', 'Conta')),
+      h('div', {}, [['dados', 'Relatório'], ['fotos', 'Fotos'], ['conta', 'Conta']].map(([id, t]) => h('button', { class: 'so-cel', 'aria-label': t, 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, icone(id))))),
+    h('nav', { class: 'menu', 'aria-label': 'Menu' }, bt('painel', 'Painel'), bt('chegadas', 'Chegadas'), bt('receber', 'Receber'), bt('lista', 'Devoluções'), bt('casos', 'Reclamações'), bt('dados', 'Relatório'), bt('fotos', 'Fotos'), bt('conta', 'Conta')),
     h('main', {}, ...conteudo));
 }
 const carregando = () => h('p', { class: 'vazio' }, 'Carregando');
 
 // ---------- peças comuns ----------
 const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
-function cartao(d) {
+const PAGOU = { pliar: 'pago pela Pliar', canal: 'pago pelo canal', confirmar: 'a confirmar no extrato' };
+const DECISAO = { comprador: 'A favor do comprador', canal: 'O canal cobriu', pliar: 'A favor da Pliar', sem: 'Encerrada sem reembolso' };
+const CONTESTOU = { aberta: 'Contestada, esperando', ganha: 'Contestação deu certo', perdida: 'Contestação não deu certo', nao: 'Não contestada' };
+function etqCaso(d) {
+  if (d.compensar_ate && new Date(d.compensar_ate) > new Date() && !d.contestacao) return h('span', { class: 'etq urgente' }, 'Pedir compensação até ' + hora(d.compensar_ate));
+  return d.caso === 'encerrado' ? h('span', { class: 'etq' + ({ pliar: ' boa', canal: ' boa', comprador: ' atencao' }[d.decisao] || '') }, DECISAO[d.decisao]) : prazoEtq(d);
+}
+const linhaReembolso = d => Number(d.reembolso) > 0 && h('span', { class: 'forte' }, `Reembolso de ${reais(d.reembolso)}, ${PAGOU[d.pago_por]}`, Number(d.compensado) > 0 ? ` · compensação de ${reais(d.compensado)}` : '');
+function cartao(d, caso) {
   const it = d.itens[0], foto = it?.imagem;
   return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
-    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
+    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), caso === true ? etqCaso(d) : d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
     h('span', { class: 'com-foto' }, foto && h('img', { src: foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }),
       h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
         h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null))),
     d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
-    h('span', { class: 'suave quebra rodape' }, `${d.pedido || 'Sem pedido'} · ${reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
+    caso === true && linhaReembolso(d),
+    caso === true && d.contestacao && h('span', { class: 'suave' }, CONTESTOU[d.contestacao]),
+    h('span', { class: 'suave quebra rodape' }, `${d.pedido || 'Sem pedido'} · ${caso === true && d.reembolso_em ? data(d.reembolso_em) : reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
 }
 // Barras de uma cor só, com o valor escrito ao lado: a comparação é de tamanho, não de categoria.
 function barras(linhas, texto = l => String(l.total)) {
@@ -122,6 +133,7 @@ const nDevolucoes = n => `${n} ${n === 1 ? 'devolução' : 'devoluções'}`;
 // Na ordem do trabalho. Cada tarefa diz o que é e leva para a lista certa.
 const TAREFAS = [
   ['responder', 'Responder no canal', 'O marketplace espera a nossa resposta e tem prazo.', true],
+  ['compensar', 'Pedir compensação à Shopee', 'A Shopee reembolsou o comprador e abriu prazo para a Pliar pedir o valor.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
   ['atrasadas', 'Cobrar as atrasadas', 'Passaram da previsão ou pararam no caminho.'],
   ['registrar', 'Registrar no C Return', 'FBA Onsite já conferido. Falta registrar no portal da Amazon.', true],
@@ -146,7 +158,7 @@ async function telaPainel() {
         h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, ajuda)), icone('seta'))))),
       emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('c return', 'C Return')).join(', ') + '.'),
       k.vencidas > 0 && h('p', { class: 'suave' }, `${nDevolucoes(k.vencidas)} já com prazo vencido, sem conferência no app. `, h('button', { class: 'elo', onclick: () => irLista('vencidas') }, 'Ver lista'))),
-    r.urgentes.length > 0 && h('section', {}, h('h2', {}, 'Prazos mais próximos'), h('ul', { class: 'lista' }, r.urgentes.map(cartao))),
+    r.urgentes.length > 0 && h('section', {}, h('h2', {}, 'Prazos mais próximos'), h('ul', { class: 'lista' }, r.urgentes.map(d => cartao(d)))),
     h('div', { class: 'cabeca' }, h('h2', {}, 'Números do período'), h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(d =>
       h('button', { 'aria-pressed': String(estado.dias === d), onclick: () => { estado.dias = d; telaPainel(); } }, `${d} dias`)))),
     h('div', { class: 'numeros' }, numero(String(n.total), 'Devoluções abertas', 'Pelos compradores, em todos os canais'), numero(reais(n.valor), 'Valor devolvido', 'Soma das devoluções do período'),
@@ -204,9 +216,9 @@ async function telaChegadas(canal) {
 }
 
 // ---------- lista ----------
-const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
-const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
+const VAZIO = { compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
+const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 async function telaLista(filtro, canal) {
   const vez = ++estado.vez;
   if (!VAZIO[filtro]) filtro = 'conferir';
@@ -230,11 +242,72 @@ async function telaLista(filtro, canal) {
         h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
           h('button', { 'aria-pressed': String(filtro === k), onclick: () => irLista(k, canal) }, t, h('span', {}, String(d.contagem[k]))))),
         h('p', { class: 'suave' }, EXPLICA[filtro]),
-        d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(cartao)) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca nesta situação.' : VAZIO[filtro]));
+        d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca nesta situação.' : VAZIO[filtro]));
       corpo.querySelectorAll('.abas').forEach(a => { const b = a.querySelector('[aria-pressed=true]'); if (b) a.scrollLeft = b.offsetLeft - a.offsetLeft - 20; });
     } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
   }
   await carregar();
+}
+
+// ---------- reclamações e reembolsos ----------
+const visaoCasos = reembolsos => h('div', { class: 'abas', role: 'group', 'aria-label': 'O que ver' }, [['Reclamações', 'casos'], ['Reembolsos', 'casos/reembolsos']].map(([t, onde]) =>
+  h('button', { 'aria-pressed': String(reembolsos === (t === 'Reembolsos')), onclick: () => { location.hash = onde; } }, t)));
+const GRUPOS_CASO = [['responder', 'Precisa da Pliar', 'Responda no site do canal antes do prazo e anote aqui o que foi feito.', 'Nenhuma reclamação esperando a Pliar.'],
+  ['analise', 'Em análise pelo canal', 'O canal está decidindo ou não pediu nada à Pliar. O produto não volta.', 'Nenhuma reclamação em análise.'],
+  ['encerradas', 'Encerradas', 'Já decididas pelo canal, sem o produto voltar.', 'Nenhuma reclamação encerrada.']];
+function campoBusca(aoMudar) {
+  const q = h('input', { id: 'q', type: 'search', placeholder: 'Produto, código ou pedido', 'aria-label': 'Buscar', enterkeyhint: 'search' });
+  let espera;
+  q.oninput = () => { clearTimeout(espera); espera = setTimeout(aoMudar, 350); };
+  return q;
+}
+async function telaReclamacoes() {
+  const vez = ++estado.vez, corpo = h('div', {}, carregando());
+  let grupo = '', pedido = 0;
+  const q = campoBusca(() => carregar());
+  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reclamações'), h('div', { class: 'procura' }, q)), visaoCasos(false), corpo);
+  async function carregar() {
+    const este = ++pedido;
+    try {
+      let r = await api('reclamacoes?' + new URLSearchParams({ grupo: grupo || 'responder', q: q.value.trim() }));
+      // sem nada esperando a Pliar, abre no que está em análise
+      if (!grupo) { grupo = r.contagem.responder ? 'responder' : 'analise'; if (grupo === 'analise') r = await api('reclamacoes?' + new URLSearchParams({ grupo, q: q.value.trim() })); }
+      if (vez !== estado.vez || este !== pedido) return;
+      const [, , explica, vazio] = GRUPOS_CASO.find(([k]) => k === grupo);
+      corpo.replaceChildren(h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, GRUPOS_CASO.map(([k, t]) =>
+        h('button', { 'aria-pressed': String(k === grupo), onclick: () => { grupo = k; carregar(); } }, t, h('span', {}, String(r.contagem[k]))))),
+      h('p', { class: 'suave' }, explica), r.devolucoes.length ? h('ul', { class: 'lista' }, r.devolucoes.map(d => cartao(d, true))) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca.' : vazio));
+    } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
+  }
+  await carregar();
+}
+async function telaReembolsos() {
+  const vez = ++estado.vez, corpo = h('div', {}, carregando()), lista = h('ul', { class: 'lista' });
+  let periodo = '30', pagou = '', pagina = 0, pedido = 0;
+  const q = campoBusca(() => carregar(true)), mais = h('button', { class: 'botao', style: 'margin:1rem auto;display:none' }, 'Mostrar mais');
+  mais.onclick = () => com(mais, 'Carregando', () => { pagina++; return carregar(false); });
+  moldura('casos', h('div', { class: 'cabeca' }, h('h1', {}, 'Reembolsos'), h('div', { class: 'procura' }, q)), visaoCasos(true), corpo, lista, mais);
+  const numero = (valor, rotulo, ajuda) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, reais(valor)), h('span', { class: 'forte' }, rotulo), h('span', { class: 'suave' }, ajuda));
+  const abas = (rotulo, opcoes, atual, mudar) => h('div', { class: 'abas', role: 'group', 'aria-label': rotulo }, opcoes.map(([v, t]) => h('button', { 'aria-pressed': String(v === atual), onclick: () => { mudar(v); carregar(true); } }, t)));
+  async function carregar(doInicio) {
+    const este = ++pedido;
+    if (doInicio) pagina = 0;
+    try {
+      const r = await api('reembolsos?' + new URLSearchParams({ periodo, pagou, pagina, q: q.value.trim() }));
+      if (vez !== estado.vez || este !== pedido) return;
+      if (doInicio) {
+        lista.replaceChildren();
+        corpo.replaceChildren(abas('Período', [['7', '7 dias'], ['30', '30 dias'], ['mes', 'Este mês'], ['passado', 'Mês passado'], ['tudo', 'Todo o período']], periodo, v => { periodo = v; }),
+          h('div', { class: 'numeros' }, numero(r.valor, 'Voltou para compradores', `${r.total} ${r.total === 1 ? 'reembolso' : 'reembolsos'}`), numero(r.pliar, 'Saiu da Pliar', 'Descontado da venda'),
+            numero(r.canal, 'O canal pagou', 'Não foi descontado da Pliar'), numero(r.compensado, 'Compensação recebida', 'A Shopee devolveu à Pliar'), Number(r.confirmar) > 0 && numero(r.confirmar, 'A confirmar', 'O desconto ainda não apareceu no extrato')),
+          abas('Quem pagou', [['', 'Todos'], ['pliar', 'Pago pela Pliar'], ['canal', 'Pago pelo canal'], ['confirmar', 'A confirmar']], pagou, v => { pagou = v; }),
+          h('div', {}, !r.mostrando && h('p', { class: 'vazio' }, 'Nenhum reembolso com esses filtros.')));
+      }
+      lista.append(...r.devolucoes.map(d => cartao(d, true)));
+      mais.style.display = r.tem_mais ? 'block' : 'none';
+    } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
+  }
+  await carregar(true);
 }
 
 // ---------- receber ----------
@@ -269,19 +342,19 @@ async function telaReceber() {
     const d = await api('devolucoes?filtro=conferir');
     if (vez !== estado.vez) return;
     estado.usuario = d.usuario;
-    corpo.replaceChildren(h('h2', {}, `Entregues esperando conferência (${d.devolucoes.length})`), d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(cartao)) : h('p', { class: 'vazio' }, VAZIO.conferir));
+    corpo.replaceChildren(h('h2', {}, `Entregues esperando conferência (${d.devolucoes.length})`), d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, VAZIO.conferir));
   } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
 }
 // A foto pode ser lida errado: mostra o que leu e a pessoa confirma tocando na devolução.
 function mostrarEtiqueta(r, onde) {
   const caixa = h('div', {});
-  if (r.devolucoes.length) caixa.append(h('p', {}, h('strong', {}, r.devolucoes.length === 1 ? 'É esta devolução? ' : 'Qual destas é a sua? '), 'Confira o pedido com a etiqueta e toque para abrir.'), h('ul', { class: 'lista' }, r.devolucoes.map(cartao)));
+  if (r.devolucoes.length) caixa.append(h('p', {}, h('strong', {}, r.devolucoes.length === 1 ? 'É esta devolução? ' : 'Qual destas é a sua? '), 'Confira o pedido com a etiqueta e toque para abrir.'), h('ul', { class: 'lista' }, r.devolucoes.map(d => cartao(d))));
   else mostrarBusca(r, caixa);
   onde.replaceChildren(h('section', { style: 'margin-bottom:1.2rem' }, r.lidos.length > 0 && h('p', { class: 'nota boa' }, 'Li na etiqueta: ', h('span', { class: 'forte quebra' }, r.lidos.join(' · ')), '. Se estiver errado, corrija no campo acima e busque.'), caixa));
 }
 function mostrarBusca(r, onde) {
   if (r.devolucoes.length === 1) { location.hash = 'devolucao/' + r.devolucoes[0].id; return; }
-  if (r.devolucoes.length) { onde.replaceChildren(h('h2', {}, 'Este código tem mais de uma devolução'), h('ul', { class: 'lista', style: 'margin-bottom:1rem' }, r.devolucoes.map(cartao))); return; }
+  if (r.devolucoes.length) { onde.replaceChildren(h('h2', {}, 'Este código tem mais de uma devolução'), h('ul', { class: 'lista', style: 'margin-bottom:1rem' }, r.devolucoes.map(d => cartao(d)))); return; }
   if (r.venda) {
     const v = r.venda;
     const b = h('button', { class: 'botao cheio', onclick: () => com(b, 'Registrando', async () => { location.hash = 'devolucao/' + (await api('nova', { pedido: v.pedido })).id; }) }, 'Receber esta devolução');
@@ -441,9 +514,14 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
     const ver = h('button', { class: 'botao cheio', onclick: () => com(ver, 'Montando', async () => { blocoNota.replaceChildren(notaPreenchida(await api(`devolucoes/${d.id}/nota`), d.id, resultado)); }) }, 'Fazer nota de devolução');
     blocoNota.append(ver);
   }
-  moldura('receber',
+  // reclamação sem devolução: não há pacote para conferir, a não ser que ele apareça
+  const semPacote = d.tipo === 'reclamacao' && !c && d.etapa !== 'chegou';
+  const talvezFechado = bloco => semPacote ? h('details', {}, h('summary', {}, 'O pacote chegou mesmo assim?'), bloco) : bloco;
+  const linhaTab = (nome, valor) => valor && h('tr', {}, h('td', {}, nome), h('td', { style: 'white-space:normal' }, valor));
+  moldura(semPacote ? 'casos' : 'receber',
     h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'lista') }, 'Voltar')),
-    h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no C Return', c?.registrada_em, 'conferencia'],
+    d.compensar_ate && new Date(d.compensar_ate) > new Date() && !r.resultado && h('p', { class: 'nota urgente' }, `A Shopee reembolsou o comprador. Peça a compensação no site da Shopee até ${hora(d.compensar_ate)} e anote abaixo o que foi feito.`),
+    !semPacote && h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no C Return', c?.registrada_em, 'conferencia'],
       ['Nota de devolução', r.nota_devolucao && !['Pendente', 'Rejeitada'].includes(r.nota_devolucao.situacao), 'nota'], ['Resultado', r.resultado && r.resultado.contestacao !== 'aberta', 'resultado']]
       .filter(Boolean).map(([t, feito, alvo], i) => h('li', { class: feito ? 'feito' : null }, h('button', { onclick: () => document.getElementById(alvo).scrollIntoView({ behavior: 'smooth' }) }, h('b', {}, feito ? icone('certo') : String(i + 1)), t, feito && h('span', { class: 'so-leitor' }, ', feito'))))),
     r.sugestao && h('div', { class: 'nota ' + ({ contestar: 'urgente', registrar: '' }[r.sugestao.tipo] ?? 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
@@ -463,11 +541,13 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
             d.rastreio && h('tr', {}, h('td', {}, 'Rastreio'), h('td', { class: 'quebra', style: 'white-space:normal' }, d.rastreio)),
             h('tr', {}, h('td', {}, 'Situação'), h('td', {}, ETAPA[d.etapa] || d.etapa)),
             h('tr', {}, h('td', {}, 'Valor'), h('td', {}, reais(d.valor))),
+            linhaTab('Reclamação', { aberto: 'Aberta', encerrado: 'Encerrada' }[d.caso]), linhaTab('Decisão do canal', DECISAO[d.decisao]),
+            Number(d.reembolso) > 0 && linhaTab('Reembolso ao comprador', `${reais(d.reembolso)}, ${PAGOU[d.pago_por]}`), Number(d.compensado) > 0 && linhaTab('Compensação do canal', reais(d.compensado)),
             d.etapa === 'caminho' && d.previsao && h('tr', {}, h('td', {}, 'Previsão de chegada'), h('td', {}, data(d.previsao))),
             d.entregue_em && h('tr', {}, h('td', {}, 'Entregue em'), h('td', {}, hora(d.entregue_em))),
             d.nota?.numero && h('tr', {}, h('td', {}, 'Nota de venda'), h('td', {}, d.nota.numero)))),
           d.pedido && h('button', { class: 'botao', onclick: () => copiar(d.pedido) }, 'Copiar pedido')),
-        pecas.length > 0 && h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
+        pecas.length > 0 && !semPacote && h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
           h('p', { class: 'suave' }, 'Marque quantas estão faltando.'),
           h('ul', { class: 'pecas' }, pecas.map((p, i) => {
             const n = h('output', {}, String(falta[i]));
@@ -476,14 +556,14 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
               h('div', { class: 'quebra' }, h('span', { class: 'forte' }, `${p.quantidade}x `), p.nome, p.codigo && h('div', { class: 'suave' }, p.codigo)),
               h('div', { class: 'passo', style: 'flex:none' }, h('button', { 'aria-label': 'Menos uma faltando: ' + p.nome, onclick: () => muda(-1) }, '−'), n, h('button', { 'aria-label': 'Mais uma faltando: ' + p.nome, onclick: () => muda(1) }, '+')));
           })))),
-      h('section', { class: 'cartao', id: 'conferencia' },
+      semPacote ? resultado : null, talvezFechado(h('section', { class: 'cartao', id: 'conferencia' },
         h('h2', {}, 'Confira e fotografe'), h('p', { class: 'suave' }, 'Mostre a etiqueta, o pacote fechado e o produto. Vídeo sem cortes vale mais na contestação. Se o produto não estiver perfeito, a foto é obrigatória.'),
         fotos, enviando,
         h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
         grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
         blocoCausa, blocoDestino,
-        h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))),
-    h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
+        h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar)))),
+    !semPacote && h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
 }
 function notaPreenchida(n, id, resultado) {
   const ciente = n.avisos.length > 0 && h('input', { type: 'checkbox', id: 'ciente' });
@@ -523,7 +603,7 @@ function notaPreenchida(n, id, resultado) {
 function blocoResultado(r) {
   const d = r.devolucao, x = r.resultado, f = { contestacao: x?.contestacao };
   const feito = h('textarea', { id: 'feito', rows: 3, maxlength: 2000, placeholder: 'Ex.: contestei no SAFE-T com 3 fotos' }); feito.value = x?.feito || '';
-  const valor = h('input', { id: 'recuperado', inputmode: 'decimal', placeholder: '0,00', autocomplete: 'off', value: x && Number(x.recuperado) ? Number(x.recuperado).toFixed(2).replace('.', ',') : '' });
+  const valor = h('input', { id: 'recuperado', inputmode: 'decimal', placeholder: '0,00', autocomplete: 'off', value: Number(x ? x.recuperado : d.compensado) ? Number(x ? x.recuperado : d.compensado).toFixed(2).replace('.', ',') : '' });
   const motivo = d.manual && h('input', { id: 'motivo', maxlength: 200, value: /^(Motivo não veio|Pacote sem pedido)/.test(d.motivo) ? '' : d.motivo, placeholder: 'Ex.: arrependimento, defeito' });
   const b = h('button', { class: 'botao cheio' }, 'Salvar resultado');
   b.onclick = () => {
@@ -599,8 +679,8 @@ async function telaDados() {
 }
 
 // Uma devolução por linha, com os campos da planilha. No computador é tabela; no celular cada linha vira um bloco.
-const rel = { q: '', periodo: '30', canal: '', situacao: 'todas', motivo: '', ordem: 'recentes', completa: false };
-const PRINCIPAIS = ['pedido', 'aberta', 'canal', 'valor', 'produtos', 'motivo', 'onde', 'estado', 'feito', 'deu_certo', 'recuperado', 'nota_devolucao', 'falta'];
+const rel = { q: '', periodo: '30', canal: '', situacao: 'todas', motivo: '', tipo: '', ordem: 'recentes', completa: false };
+const PRINCIPAIS = ['pedido', 'aberta', 'canal', 'valor', 'produtos', 'motivo', 'onde', 'estado', 'decisao', 'reembolso', 'pago_por', 'feito', 'deu_certo', 'recuperado', 'nota_devolucao', 'falta'];
 async function telaRelatorio() {
   const vez = ++estado.vez;
   let pagina = 0, pedido = 0, espera, colunas = [];
@@ -647,6 +727,7 @@ async function telaRelatorio() {
     h('div', { class: 'filtros seis' }, h('div', {}, h('label', { for: 'q' }, 'Buscar'), q),
       escolha('periodo', 'Período', [['7', '7 dias'], ['30', '30 dias'], ['60', '60 dias'], ['90', '90 dias'], ['mes', 'Este mês'], ['passado', 'Mês passado'], ['tudo', 'Todo o período']]),
       canal, escolha('situacao', 'Situação', [['todas', 'Todas'], ...ABAS.filter(([k]) => k !== 'todas')]), motivo,
+      escolha('tipo', 'Tipo', [['', 'Devoluções e reclamações'], ['devolucao', 'Só devoluções'], ['reclamacao', 'Só reclamações sem devolução']]),
       escolha('ordem', 'Ordem', [['recentes', 'Mais recentes'], ['antigas', 'Mais antigas'], ['valor', 'Maior valor']])),
     h('div', { class: 'cabeca' }, total, h('label', { class: 'ciente', for: 'r-completa' }, todas, 'Mostrar todas as colunas')), tabela, mais);
   await carregar(true);
@@ -680,6 +761,7 @@ function irPara() {
   if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
   else if (t === 'fotos') telaFotos();
   else if (t === 'dados') id === 'graficos' ? telaDados() : telaRelatorio();
+  else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : telaReclamacoes();
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();
   else if (t === 'chegadas') telaChegadas(decodeURIComponent(id || ''));

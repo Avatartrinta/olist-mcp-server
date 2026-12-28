@@ -65,6 +65,10 @@ ETAPAS = {"caminho": "A caminho", "chegou": "Entregue na Pliar", "responder": "R
           "armazem": "Vai para o armazém do canal", "sem_retorno": "Produto não volta"}
 CONTESTACOES = {"nao": "Não contestamos", "aberta": "Contestamos, aguardando resposta", "ganha": "Contestamos e deu certo", "perdida": "Contestamos e não deu certo"}
 BRT = datetime.timezone(datetime.timedelta(hours=-3))
+TIPOS = {"devolucao": "Devolução", "reclamacao": "Reclamação sem devolução"}
+CASOS = {"aberto": "Aberta", "encerrado": "Encerrada"}
+DECISOES = {"comprador": "A favor do comprador", "canal": "O canal cobriu o reembolso", "pliar": "A favor da Pliar", "sem": "Encerrada sem reembolso"}
+PAGOU = {"pliar": "Pliar", "canal": "O canal", "confirmar": "A confirmar no extrato"}
 DESTINOS = {"venda": "Volta para venda", "analise": "Vai para análise", "descarte": "Descarte", "nada": "Nada entrou"}
 TIPOS_MIDIA = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
@@ -90,6 +94,11 @@ ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS completa boolean NOT NULL DEFAUL
 ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS postar_ate timestamptz, ADD COLUMN IF NOT EXISTS postada_em timestamptz,
   ADD COLUMN IF NOT EXISTS previsao timestamptz, ADD COLUMN IF NOT EXISTS entregue_em timestamptz, ADD COLUMN IF NOT EXISTS movimento_em timestamptz,
   ADD COLUMN IF NOT EXISTS movimento text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS acompanhada_em timestamptz;
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS tipo text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS caso text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS decisao text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS decidida_em timestamptz,
+  ADD COLUMN IF NOT EXISTS reembolso numeric(12,2) NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS reembolso_em timestamptz,
+  ADD COLUMN IF NOT EXISTS pago_por text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS compensado numeric(12,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS compensar_ate timestamptz, ADD COLUMN IF NOT EXISTS contas_em timestamptz;
 CREATE INDEX IF NOT EXISTS devolucoes_codigos ON devolucoes USING gin (codigos);
 CREATE INDEX IF NOT EXISTS devolucoes_pedido ON devolucoes (pedido);
 CREATE TABLE IF NOT EXISTS conferencias (
@@ -159,6 +168,34 @@ async def acompanhar(id_dev: int, p: dict) -> None:
               (p["postada_em"], p["previsao"], p["entregue_em"], p["movimento_em"], p["movimento"], id_dev))
 
 
+async def guardar_caso(id_dev: int, c: dict) -> None:
+    """Situação da reclamação e do reembolso. Reembolso None = não lido agora: vale o total quando o comprador ganhou."""
+    await sql("UPDATE devolucoes SET tipo=%(tipo)s, caso=%(caso)s, decisao=%(decisao)s, decidida_em=%(decidida_em)s, "
+              "reembolso=coalesce(%(reembolso)s, CASE WHEN reembolso > 0 THEN reembolso WHEN %(decisao)s IN ('comprador', 'canal') THEN valor ELSE 0 END) WHERE id=%(id)s",
+              {**c, "id": id_dev})
+    # quem pagou: o Mercado Livre diz na decisão; na Shopee vem do extrato do pedido
+    await sql("UPDATE devolucoes SET reembolso_em=CASE WHEN reembolso > 0 THEN coalesce(decidida_em, reembolso_em, canal_em) END, "
+              "pago_por=CASE WHEN reembolso > 0 THEN coalesce(%s, nullif(pago_por, ''), 'confirmar') ELSE '' END WHERE id=%s", (c.get("pago_por"), id_dev))
+
+
+async def ler_contas_shopee() -> int:
+    """Extrato dos pedidos reembolsados. Relê por um mês, porque o débito e a compensação podem entrar dias depois."""
+    n = 0
+    for d in await sql("SELECT DISTINCT ON (pedido) id, pedido, reembolso_em FROM devolucoes WHERE canal='Shopee' AND reembolso > 0 AND pedido <> '' AND "
+                       "(contas_em IS NULL OR (contas_em < now() - interval '1 day' AND reembolso_em > now() - interval '30 days')) ORDER BY pedido, id LIMIT 60"):
+        r = await canais.talvez(canais.shopee_get("/api/v2/payment/get_escrow_detail", {"order_sn": d["pedido"]}))
+        if not (r or {}).get("order_income"):
+            continue
+        c = canais.contas_shopee(r["order_income"])
+        recente = d["reembolso_em"] and d["reembolso_em"] > datetime.datetime.now(UTC) - datetime.timedelta(days=10)
+        pagou = "pliar" if c["debito"] else "confirmar" if recente else "canal"
+        # pedido com mais de uma reclamação: a compensação é do pedido, então conta uma vez só
+        await sql("UPDATE devolucoes SET pago_por=%s, compensado=CASE WHEN id=%s THEN %s ELSE 0 END, contas_em=now() WHERE canal='Shopee' AND pedido=%s AND reembolso > 0",
+                  (pagou, d["id"], c["compensado"], d["pedido"]))
+        n += 1
+    return n
+
+
 async def sincronizar_shopee() -> int:
     agora = int(time.time())
     ini, n = agora - DIAS_HISTORICO * 86400, 0
@@ -183,11 +220,18 @@ async def sincronizar_shopee() -> int:
                 await sql("UPDATE devolucoes SET postar_ate=%s WHERE id=%s", (canais.ts(x.get("return_ship_due_date")), ident))
                 if t:
                     await acompanhar(ident, canais.percurso_shopee(t))
+                await guardar_caso(ident, canais.caso_shopee(x))
+                ate = None
+                if x.get("seller_compensation_status") == "PENDING_REQUEST":
+                    det = await canais.talvez(canais.shopee_get("/api/v2/returns/get_return_detail", {"return_sn": chave}))
+                    ate = canais.ts(((det or {}).get("seller_compensation") or {}).get("seller_compensation_due_date"))
+                await sql("UPDATE devolucoes SET compensar_ate=%s WHERE id=%s AND compensar_ate IS DISTINCT FROM %s", (ate, ident, ate))
                 n += 1
             if not r.get("more"):
                 break
             pagina += 1
         ini = fim
+    await ler_contas_shopee()
     return n
 
 
@@ -201,7 +245,7 @@ async def complemento(caminho: str) -> tuple[dict | None, bool]:
 
 async def sincronizar_ml() -> int:
     corte = datetime.datetime.now(UTC) - datetime.timedelta(days=DIAS_HISTORICO)
-    vistos = {r["chave"]: r for r in await sql("SELECT chave, canal_em, etapa, completa, acompanhada_em FROM devolucoes WHERE canal='Mercado Livre'")}
+    vistos = {r["chave"]: r for r in await sql("SELECT id, chave, canal_em, etapa, completa, acompanhada_em, tipo, rastreio FROM devolucoes WHERE canal='Mercado Livre'")}
     n = 0
     for situacao in ("opened", "closed"):
         for pagina in range(20):
@@ -215,6 +259,8 @@ async def sincronizar_ml() -> int:
                 # entregue, encerrada e sem mudança desde a última leitura: nada a buscar
                 if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder") \
                         and (antes["etapa"] != "chegou" or antes["acompanhada_em"]):
+                    if not antes["tipo"]:  # gravada antes de o app guardar a decisão: a lista já traz o que falta
+                        await guardar_caso(antes["id"], canais.caso_ml(c, None, {"shipments": True} if antes["rastreio"] else None))
                     continue
                 base = f"/post-purchase/v1/claims/{c['id']}"
                 try:
@@ -234,6 +280,7 @@ async def sincronizar_ml() -> int:
                 reputacao, ok3 = await complemento(base + "/affects-reputation")
                 d = canais.normaliza_ml(c, retorno, detalhe, pedido, reputacao)
                 ident = await gravar(d, completa=ok1 and ok2 and ok3)
+                await guardar_caso(ident, canais.caso_ml(c, pedido, retorno))
                 envio = next((s.get("shipment_id") for s in (retorno or {}).get("shipments") or [] if (s.get("destination") or {}).get("name") == "seller_address"), None)
                 if envio and d["etapa"] in ("caminho", "chegou"):
                     historia, ok4 = await complemento(f"/shipments/{envio}/history")
@@ -431,6 +478,8 @@ FILTROS = {
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
     "atrasadas": f"c.devolucao_id IS NULL AND d.etapa='caminho' AND {ATRASADA}",
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
+    "compensar": "d.compensar_ate > now() AND r.devolucao_id IS NULL",
+    "reclamacoes": "d.tipo='reclamacao' AND d.caso='aberto'",
     "registrar": f"d.canal='{ONSITE}' AND c.devolucao_id IS NOT NULL AND c.registrada_em IS NULL",
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
     "contestando": "r.contestacao = 'aberta'",
@@ -447,7 +496,7 @@ JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEV
 ORDEM = {"conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": "c.recebida_em",
          "contestando": "r.alterado_em", "vencidas": "d.prazo DESC NULLS LAST", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
-           "d.afeta_reputacao, d.criada_em, d.itens, d.manual, c.estado, c.recebida_em, u.nome AS conferida_por")
+           "d.afeta_reputacao, d.criada_em, d.itens, d.manual, d.tipo, d.caso, d.decisao, d.decidida_em, d.reembolso, d.reembolso_em, d.pago_por, d.compensado, d.compensar_ate, c.estado, c.recebida_em, u.nome AS conferida_por")
 
 
 def saida(d, codigo: int = 200) -> Response:
@@ -1114,6 +1163,10 @@ RELATORIO = [
     ("estado", "Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("causa", "Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
     ("faltando", "Peças faltando", 30, None, lambda x: _itens(x["faltando"])), ("destino", "Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
     ("observacao", "Observação", 40, None, lambda x: x["observacao"]), ("fotos", "Fotos e vídeos", 10, "0", lambda x: x["fotos"]),
+    ("tipo", "Tipo", 24, None, lambda x: TIPOS.get(x["tipo"], TIPOS["devolucao"])), ("caso", "Reclamação", 14, None, lambda x: CASOS.get(x["caso"])),
+    ("decisao", "Decisão do canal", 28, None, lambda x: DECISOES.get(x["decisao"])),
+    ("reembolso", "Reembolso ao comprador", 14, REAL, lambda x: float(x["reembolso"]) or None), ("reembolso_em", "Reembolso em", 12, DATA, lambda x: _dia(x["reembolso_em"])),
+    ("pago_por", "Quem pagou o reembolso", 18, None, lambda x: PAGOU.get(x["pago_por"])), ("compensado", "Compensação do canal", 14, REAL, lambda x: float(x["compensado"]) or None),
     ("feito", "O que foi feito", 45, None, lambda x: x["feito"]), ("contestacao", "Contestação", 32, None, lambda x: CONTESTACOES.get(x["contestacao"])),
     ("deu_certo", "Deu certo?", 16, None, lambda x: DEU_CERTO.get(x["contestacao"])),
     ("recuperado", "Valor recuperado", 14, REAL, lambda x: float(x["recuperado"]) if x["contestacao"] else None),
@@ -1193,12 +1246,60 @@ def filtro_relatorio(p) -> tuple[str, list, str]:
         raise Recusa("Filtro inválido.")
     onde = f"WHERE {PERIODOS[periodo]} AND {FILTROS[situacao]} AND d.situacao_canal NOT IN ('CANCELLED', 'cancelled')"
     args = []
-    for nome, campo in (("canal", "d.canal"), ("motivo", "d.motivo")):
+    for nome, campo in (("canal", "d.canal"), ("motivo", "d.motivo"), ("tipo", "coalesce(nullif(d.tipo, ''), 'devolucao')")):
         if p.get(nome):
             onde += f" AND {campo} = %s"
             args.append(p[nome])
     busca, mais = condicao_busca(p.get("q", ""))
     return onde + busca, args + mais, ORDENS[ordem]
+
+
+RECLAMACOES = {
+    "responder": f"({FILTROS['compensar']} OR (d.tipo='reclamacao' AND d.caso='aberto' AND {FILTROS['responder']}))",
+    "analise": f"d.tipo='reclamacao' AND d.caso='aberto' AND NOT coalesce({FILTROS['responder']}, false)",
+    "encerradas": "d.tipo='reclamacao' AND d.caso='encerrado'",
+}
+
+
+async def api_reclamacoes(req: Request):
+    """Reclamações que não trazem o produto de volta, e as que têm prazo para pedir compensação."""
+    u = await usuario(req)
+    p = req.query_params
+    grupo = p.get("grupo", "responder")
+    if grupo not in RECLAMACOES:
+        raise Recusa("Filtro inválido.")
+    busca, args = condicao_busca(p.get("q", ""))
+    if p.get("canal"):
+        busca += " AND d.canal = %s"
+        args.append(p["canal"])
+    ordem = "coalesce(d.compensar_ate, d.prazo)" if grupo == "responder" else "d.criada_em DESC" if grupo == "analise" else "d.decidida_em DESC NULLS LAST"
+    return saida({"usuario": {"nome": u["nome"], "admin": u["admin"]},
+                  "contagem": await sql("SELECT " + ", ".join(f"count(*) FILTER (WHERE {w}) AS {k}" for k, w in RECLAMACOES.items()) + f" {JUNCAO_TUDO} WHERE true{busca}", args, um=True),
+                  "devolucoes": await sql(f"SELECT {COLUNAS}, r.contestacao {JUNCAO_TUDO} WHERE {RECLAMACOES[grupo]}{busca} ORDER BY {ordem}, d.id LIMIT 200", args)})
+
+
+async def api_reembolsos(req: Request):
+    """Dinheiro que voltou para o comprador: quanto foi, quem pagou e quanto o canal compensou."""
+    u = await usuario(req)
+    p = req.query_params
+    periodo, pagou = p.get("periodo", "30"), p.get("pagou", "")
+    if periodo not in PERIODOS or pagou and pagou not in PAGOU:
+        raise Recusa("Filtro inválido.")
+    busca, args = condicao_busca(p.get("q", ""))
+    onde = f"WHERE d.reembolso > 0 AND {PERIODOS[periodo].replace('d.criada_em', 'd.reembolso_em')}{busca}"
+    if p.get("canal"):
+        onde += " AND d.canal = %s"
+        args.append(p["canal"])
+    soma = await sql("SELECT count(*) AS total, coalesce(sum(d.reembolso), 0) AS valor, coalesce(sum(d.compensado), 0) AS compensado, "
+                     + ", ".join(f"coalesce(sum(d.reembolso) FILTER (WHERE d.pago_por='{k}'), 0) AS {k}" for k in PAGOU) + f" {JUNCAO_TUDO} {onde}", args, um=True)
+    if pagou:
+        onde += " AND d.pago_por = %s"
+        args.append(pagou)
+    pagina = min(1000, int(p["pagina"])) if p.get("pagina", "").isdigit() else 0
+    n = await sql(f"SELECT count(*) AS n {JUNCAO_TUDO} {onde}", args, um=True)
+    return saida({**soma, "usuario": {"nome": u["nome"], "admin": u["admin"]}, "mostrando": n["n"], "tem_mais": (pagina + 1) * LINHAS_RELATORIO < n["n"],
+                  "devolucoes": await sql(f"SELECT {COLUNAS}, r.contestacao {JUNCAO_TUDO} {onde} ORDER BY d.reembolso_em DESC, d.id DESC "
+                                          f"LIMIT {LINHAS_RELATORIO} OFFSET {pagina * LINHAS_RELATORIO}", args)})
 
 
 async def linhas_relatorio(onde: str = "", args=(), ordem: str = "d.criada_em DESC", corte: str = "") -> list[dict]:
@@ -1293,7 +1394,8 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
-    Route("/api/resumo", api_resumo), Route("/api/relatorio", api_relatorio), Route("/api/devolucoes.xlsx", api_excel),
+    Route("/api/resumo", api_resumo), Route("/api/relatorio", api_relatorio),
+    Route("/api/reclamacoes", api_reclamacoes), Route("/api/reembolsos", api_reembolsos), Route("/api/devolucoes.xlsx", api_excel),
     Mount("/static", StaticFiles(directory=BASE / "static")),
 ])
 app.add_middleware(Cabecalhos)

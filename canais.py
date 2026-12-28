@@ -258,6 +258,37 @@ def normaliza_ml(c: dict, retorno: dict | None, detalhe: dict | None, pedido: di
     }
 
 
+def caso_shopee(x: dict) -> dict:
+    """A reclamação por trás da devolução: se ainda está aberta, como terminou e quanto voltou para o comprador."""
+    situacao = x.get("status") or ""
+    pago = situacao in ("ACCEPTED", "COMPLETED")
+    fim = pago or situacao in ("CANCELLED", "CLOSED")
+    return {"tipo": "devolucao" if x.get("needs_logistics") and x.get("return_solution") != 1 else "reclamacao",
+            "caso": "encerrado" if fim else "aberto", "decisao": "comprador" if pago else "sem" if fim else "",
+            "decidida_em": ts(x.get("update_time")) if fim else None, "reembolso": x.get("refund_amount") or 0 if pago else 0}
+
+
+def contas_shopee(renda: dict) -> dict:
+    """Quanto do reembolso saiu da Pliar e quanto a Shopee compensou, pelo extrato do pedido."""
+    ajustes = [float(a.get("amount") or 0) for a in renda.get("order_adjustment") or []]
+    debito = -min(0.0, float(renda.get("seller_return_refund") or 0)) - sum(a for a in ajustes if a < 0)
+    return {"debito": round(debito, 2), "compensado": round(max(float(renda.get("seller_lost_compensation") or 0), sum(a for a in ajustes if a > 0)), 2)}
+
+
+def caso_ml(c: dict, pedido: dict | None = None, retorno: dict | None = None) -> dict:
+    """Decisão da reclamação. Quando os dois lados são beneficiados, o Mercado Livre cobre o reembolso (pagamento "bpp_covered")."""
+    fim, res = c.get("status") == "closed", c.get("resolution") or {}
+    ganhou = set(res.get("benefited") or [])
+    decisao = "" if not fim else "canal" if len(ganhou) > 1 else "comprador" if "complainant" in ganhou else "pliar" if ganhou else "sem"
+    pagamentos = (pedido or {}).get("payments") or []
+    reembolso = sum(float(p.get("transaction_amount_refunded") or 0) for p in pagamentos) if pagamentos else None
+    if reembolso and any(p.get("status_detail") == "bpp_covered" for p in pagamentos):
+        decisao = decisao and "canal"
+    return {"tipo": "devolucao" if c.get("type") == "returns" or (retorno or {}).get("shipments") else "reclamacao",
+            "caso": "encerrado" if fim else "aberto", "decisao": decisao, "decidida_em": ts(res.get("date_created")) if fim else None,
+            "reembolso": reembolso, "pago_por": "canal" if decisao == "canal" else "pliar"}
+
+
 def percurso_shopee(t: dict) -> dict:
     """Postagem, previsão e último movimento da volta."""
     ev = [(e["update_time"], (e.get("tracking_description") or "").strip()) for e in t.get("tracking_info") or [] if e.get("update_time")]
