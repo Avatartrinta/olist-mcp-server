@@ -109,7 +109,7 @@ class ClienteMCP:
 
 shopee = ClienteMCP("Shopee", os.environ.get("SHOPEE_MCP_URL", "https://shopee-mcp-production-eb61.up.railway.app/mcp"),
                     os.environ.get("SHOPEE_MCP_TOKEN", ""))
-ml = ClienteMCP("Mercado Livre", os.environ.get("ML_MCP_URL", "https://ml-mcp-pliar-production.up.railway.app/mcp"),
+ml = ClienteMCP("Mercado Livre", os.environ.get("ML_MCP_URL", "https://avatartrinta-ml-api-pliar-production.up.railway.app/mcp"),
                 os.environ.get("ML_MCP_TOKEN", ""))
 olist = ClienteMCP("Olist", os.environ.get("OLIST_MCP_URL", "https://olist-mcp-server-production.up.railway.app/mcp"),
                    os.environ.get("OLIST_MCP_TOKEN", ""))

@@ -199,23 +199,6 @@ async def testar_olist() -> int:
     return len((await canais.olist_get("/notas", {"limit": 1})).get("itens") or [])
 
 
-async def diagnostico_ml():
-    outro = canais.ClienteMCP("ML-API", "https://avatartrinta-ml-api-pliar-production.up.railway.app/mcp", canais.ml.token)
-    try:
-        d = await outro.ferramenta("status_conexao", {})
-        log("diag ml-api autorizado", d.get("autorizado"))
-    except Exception as e:  # noqa: BLE001
-        log("diag ml-api", type(e).__name__, str(e)[:200])
-    try:
-        c = canais.ClienteMCP("ML-MCP", canais.ml.url, canais.ml.token)
-        await c._iniciar()
-        d = c._ler((await c._post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).text)
-        for t in d["result"]["tools"]:
-            log("diag ferramenta", t["name"], list(t["inputSchema"].get("properties") or {}), (t.get("description") or "")[:110].replace(chr(10), " "))
-    except Exception as e:  # noqa: BLE001
-        log("diag ml-mcp", type(e).__name__, str(e)[:200])
-
-
 async def ciclo(cliente: canais.ClienteMCP, funcao):
     """Repete a leitura de um canal; erro fica visível na tela e no log."""
     while True:
@@ -649,7 +632,6 @@ async def vida(app):
     async with pool.connection() as con:
         await con.execute(ESQUEMA)
     await sql("DELETE FROM sessoes WHERE expira < now()")
-    asyncio.create_task(diagnostico_ml())
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.olist, testar_olist))] if SINCRONIZAR else []
