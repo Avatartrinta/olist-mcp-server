@@ -358,6 +358,13 @@ async def sincronizar_amazon() -> int:
     await marcar_lido("Amazon: reembolsos", agora)
     await criar_reembolsadas()
     await aplicar_reembolsos()
+    log("amazon por canal:", ", ".join(f"{x['canal']}={x['n']} ({x['r']} com reembolso, R$ {x['v']})" for x in await sql(
+        "SELECT canal, count(*) AS n, count(*) FILTER (WHERE reembolso > 0) AS r, sum(reembolso) AS v FROM devolucoes WHERE canal LIKE 'Amazon%%' GROUP BY 1 ORDER BY 1")))
+    log("amazon, pedidos de 22/11 a 20/12:", ", ".join(f"{x['canal']}={x['n']}" for x in await sql(
+        "SELECT d.canal, count(DISTINCT a.pedido) AS n FROM reembolsos_amazon a JOIN devolucoes d ON d.pedido=a.pedido AND d.canal LIKE 'Amazon%%' "
+        "WHERE a.em >= '2026-11-22 00:00-03' AND a.em < '2026-12-21 00:00-03' GROUP BY 1 ORDER BY 1")))
+    log("amazon por dia:", ", ".join(f"{x['dia']}={x['n']} (R$ {x['v']})" for x in await sql(
+        "SELECT (em AT TIME ZONE 'UTC')::date AS dia, count(*) AS n, sum(valor) AS v FROM reembolsos_amazon WHERE em > now() - interval '5 days' GROUP BY 1 ORDER BY 1")))
     if falha:
         raise falha
     return n
