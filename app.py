@@ -55,6 +55,8 @@ CAUSAS = {
     "separacao": "Erro de separação", "embalagem": "Embalagem", "fabricacao": "Fabricação",
     "anuncio": "Anúncio confuso", "transporte": "Transporte", "comprador": "Comprador", "nao_sei": "Ainda não sei",
 }
+ONSITE, AMAZON_PROPRIO = "Amazon FBA Onsite", "Amazon envio próprio"
+CANAIS_AVULSOS = [ONSITE, AMAZON_PROPRIO, "Shopee", "Mercado Livre", "TikTok Shop", "Shein", "Magalu", "Outro"]
 DESTINOS = {"venda": "Volta para venda", "analise": "Vai para análise", "descarte": "Descarte", "nada": "Nada entrou"}
 TIPOS_MIDIA = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
@@ -84,9 +86,11 @@ CREATE TABLE IF NOT EXISTS conferencias (
   estado text NOT NULL, causa text NOT NULL, destino text NOT NULL,
   faltando jsonb NOT NULL DEFAULT '[]', observacao text NOT NULL DEFAULT '',
   recebida_em timestamptz NOT NULL DEFAULT now(), alterada_em timestamptz NOT NULL DEFAULT now());
+ALTER TABLE conferencias ADD COLUMN IF NOT EXISTS registrada_em timestamptz;
 CREATE TABLE IF NOT EXISTS midias (
   id uuid PRIMARY KEY, devolucao_id int NOT NULL REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   arquivo text NOT NULL, mime text NOT NULL, tamanho bigint NOT NULL, criada_em timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS midias_devolucao ON midias (devolucao_id);
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -362,6 +366,7 @@ FILTROS = {
     "analise": "c.devolucao_id IS NULL AND d.etapa='analise'",
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
+    "registrar": f"d.canal='{ONSITE}' AND c.devolucao_id IS NOT NULL AND c.registrada_em IS NULL",
     "conferidas": "c.devolucao_id IS NOT NULL",
 }
 JUNCAO = "FROM devolucoes d LEFT JOIN conferencias c ON c.devolucao_id=d.id LEFT JOIN usuarios u ON u.id=c.usuario_id"
@@ -402,6 +407,8 @@ def codigos_lidos(texto: str) -> list[str]:
             achados += [str(v) for v in j.values() if isinstance(v, (str, int))]
     except ValueError:
         achados += re.findall(r"[A-Za-z0-9-]{8,}", texto)
+    # pedido da Amazon digitado ou lido sem os traços
+    achados += [f"{m[:3]}-{m[3:10]}-{m[10:]}" for m in re.findall(r"(?<!\d)70[0-9]\d{14}(?!\d)", texto)]
     return [a for a in dict.fromkeys(a.strip().upper().lstrip("#") for a in achados) if len(a) >= 6][:30]
 
 
@@ -417,22 +424,27 @@ async def api_buscar(req: Request):
     # Não veio dos canais: tenta achar a venda no Olist pelo número do pedido (vale para qualquer canal).
     if not canais.olist.configurado:
         return saida({"devolucoes": [], "aviso": "Não achei nas devoluções lidas, e a busca de vendas no Olist ainda não está ligada."})
-    for cod in [c for c in cods if re.fullmatch(r"[A-Z0-9-]{8,40}", c)][:3]:
+    amazon = [c for c in cods if re.fullmatch(r"70\d-\d{7}-\d{7}", c)]
+    avulsa = {"codigo": (amazon or cods)[0][:200], "canais": CANAIS_AVULSOS}
+    for cod in (amazon or [c for c in cods if re.fullmatch(r"[A-Z0-9-]{8,40}", c)])[:3]:
         try:
             nota = await canais.nota_de_venda(cod)
         except CanalErro as e:
             log("busca olist", e)
-            return saida({"devolucoes": [], "aviso": "O Olist não respondeu agora. Tente de novo em instantes."})
+            return saida({"devolucoes": [], "avulsa": avulsa, "aviso": "O Olist não respondeu agora. Tente de novo em instantes."})
         if nota:
             return saida({"devolucoes": [], "venda": {"pedido": cod, "canal": nota["canal"] or "Outro", "numero": nota["numero"],
                                                       "data": nota["data"], "valor": nota["valor"], "pecas": nota["pecas"]}})
-    return saida({"devolucoes": [], "aviso": "Não achei esse código nas devoluções nem nas vendas. Confira o número do pedido."})
+    return saida({"devolucoes": [], "avulsa": avulsa, "aviso": "Não achei esse código nas devoluções nem nas vendas. Confira o número do pedido."})
 
 
 async def api_nova(req: Request):
     """Registra devolução que não veio dos canais, a partir da venda no Olist."""
     u = await usuario(req)
-    pedido = str((await corpo(req)).get("pedido") or "").strip().upper()
+    b = await corpo(req)
+    if b.get("codigo"):
+        return await nova_avulsa(u, b)
+    pedido = str(b.get("pedido") or "").strip().upper()
     if not re.fullmatch(r"[A-Z0-9-]{6,40}", pedido):
         raise Recusa("Número de pedido inválido.")
     try:
@@ -441,13 +453,27 @@ async def api_nova(req: Request):
         raise Recusa("O Olist não respondeu agora. Tente de novo em instantes.", 502) from None
     if not nota:
         raise Recusa("Não achei essa venda no Olist.", 404)
-    r = await sql("INSERT INTO devolucoes (canal, chave, pedido, codigos, motivo, etapa, valor, criada_em, canal_em, itens, nota, manual) "
-                  "VALUES (%s, %s, %s, %s, 'Motivo não veio do canal', 'chegou', %s, now(), now(), %s, %s, true) "
+    # SAFE-T: 7 dias corridos a partir da entrega, então conta do recebimento
+    r = await sql("INSERT INTO devolucoes (canal, chave, pedido, codigos, motivo, etapa, valor, prazo, criada_em, canal_em, itens, nota, manual) "
+                  "VALUES (%s, %s, %s, %s, 'Motivo não veio do canal', 'chegou', %s, CASE WHEN %s THEN now() + interval '7 days' END, now(), now(), %s, %s, true) "
                   "ON CONFLICT (canal, chave) DO UPDATE SET sincronizada_em=now() RETURNING id",
-                  (nota["canal"] or "Outro", f"pedido-{pedido}", pedido, [pedido], nota["valor"],
+                  (nota["canal"] or "Outro", f"pedido-{pedido}", pedido, [pedido], nota["valor"], nota["canal"] == AMAZON_PROPRIO,
                    Jsonb([{"nome": p["nome"], "sku": p["codigo"], "quantidade": p["quantidade"], "imagem": None} for p in nota["pecas"]]),
                    Jsonb(nota)), um=True)
     await evento(r["id"], u, "criada à mão")
+    return saida({"id": r["id"]})
+
+
+async def nova_avulsa(u: dict, b: dict) -> Response:
+    """Pacote que ninguém reconheceu: guarda o código lido e as fotos para identificar depois."""
+    cod, canal = str(b["codigo"]).strip().upper()[:200], b.get("canal")
+    if len(cod) < 6 or canal not in CANAIS_AVULSOS:
+        raise Recusa("Escolha o canal do pacote.")
+    r = await sql("INSERT INTO devolucoes (canal, chave, pedido, codigos, motivo, etapa, prazo, criada_em, canal_em, manual) "
+                  "VALUES (%s, %s, %s, %s, 'Pacote sem pedido identificado', 'chegou', CASE WHEN %s THEN now() + interval '7 days' END, now(), now(), true) "
+                  "ON CONFLICT (canal, chave) DO UPDATE SET sincronizada_em=now() RETURNING id",
+                  (canal, f"avulsa-{cod}", cod if re.fullmatch(r"70\d-\d{7}-\d{7}", cod) else "", codigos_lidos(cod), canal == AMAZON_PROPRIO), um=True)
+    await evento(r["id"], u, "criada sem pedido", {"codigo": cod})
     return saida({"id": r["id"]})
 
 
@@ -467,6 +493,15 @@ def sugestao(d: dict, c: dict | None) -> dict | None:
     if not c:
         return None
     e = c["estado"]
+    if d["canal"] == ONSITE:
+        if c["registrada_em"]:
+            return {"tipo": "aceitar", "texto": "Registrada no C Return."}
+        if e == "perfeito":
+            return {"tipo": "registrar", "texto": "Registre agora no C Return, da Amazon, e devolva o produto ao estoque Onsite."}
+        return {"tipo": "registrar", "texto": f"Registre agora no C Return com o estado real ({ESTADOS[e].lower()}). "
+                                             "As fotos ficam guardadas aqui para pedir o reembolso ao Suporte ao Vendedor da Amazon."}
+    if d["canal"] == AMAZON_PROPRIO and e in ("incompleto", "avariado", "trocado", "vazio"):
+        return {"tipo": "contestar", "texto": "Se a Amazon já debitou o pedido, abra um SAFE-T com as fotos. São 7 dias corridos a partir da entrega ou do aviso de reembolso, o que vier primeiro."}
     if e == "errado":
         return {"tipo": "aceitar", "texto": "Falha nossa: aceite a devolução. A causa fica registrada para corrigir a separação."}
     if e in ("incompleto", "avariado", "trocado", "vazio"):
@@ -501,6 +536,8 @@ async def api_conferir(req: Request):
         raise Recusa("Marque o estado do produto.")
     if causa not in CAUSAS or destino not in DESTINOS:
         raise Recusa("Marque a causa e o destino.")
+    if estado != "perfeito" and not await sql("SELECT 1 FROM midias WHERE devolucao_id=%s LIMIT 1", (d["id"],), um=True):
+        raise Recusa("Tire pelo menos uma foto do problema antes de concluir.")
     faltando = [{"codigo": str(f.get("codigo") or "")[:60], "nome": str(f.get("nome") or "")[:200],
                  "quantidade": max(0, min(999, int(float(f.get("quantidade") or 0))))}
                 for f in (b.get("faltando") or [])[:50] if isinstance(f, dict)]
@@ -510,6 +547,19 @@ async def api_conferir(req: Request):
               "faltando=EXCLUDED.faltando, observacao=EXCLUDED.observacao, alterada_em=now()",
               (d["id"], u["id"], estado, causa, destino, Jsonb(faltando), obs))
     await evento(d["id"], u, "conferida", {"estado": estado, "causa": causa, "destino": destino, "faltando": faltando, "observacao": obs})
+    return await api_detalhe(req)
+
+
+async def api_registrar(req: Request):
+    """Marca, só aqui no app, que a devolução já foi registrada no portal da Amazon."""
+    u = await usuario(req)
+    d, feito = await achar(req), bool((await corpo(req)).get("feito"))
+    if d["canal"] != ONSITE:
+        raise Recusa("Só as devoluções do FBA Onsite passam pelo C Return.")
+    r = await sql("UPDATE conferencias SET registrada_em=CASE WHEN %s THEN now() END WHERE devolucao_id=%s RETURNING devolucao_id", (feito, d["id"]), um=True)
+    if not r:
+        raise Recusa("Conclua a conferência antes.")
+    await evento(d["id"], u, "registrada no C Return" if feito else "registro no C Return desfeito")
     return await api_detalhe(req)
 
 
@@ -567,6 +617,45 @@ async def ver_midia(req: Request):
     return FileResponse(MIDIA_DIR / m["arquivo"], media_type=m["mime"], headers={"Cache-Control": "private, max-age=86400"})
 
 
+POR_PAGINA = 24
+ACENTOS = ("áàâãéêíóôõúüç", "aaaaeeiooouuc")
+
+
+async def api_fotos(req: Request):
+    """Base de imagens: devoluções com foto ou vídeo, por estado, canal, produto e período."""
+    await usuario(req)
+    p = req.query_params
+    onde, args = ["EXISTS (SELECT 1 FROM midias m WHERE m.devolucao_id=d.id)"], []
+    estado = p.get("estado", "problema")
+    if estado == "problema":
+        onde.append("c.estado <> 'perfeito'")
+    elif estado in ESTADOS:
+        onde.append("c.estado = %s")
+        args.append(estado)
+    elif estado != "todas":
+        raise Recusa("Filtro inválido.")
+    if p.get("canal"):
+        onde.append("d.canal = %s")
+        args.append(p["canal"])
+    if p.get("dias", "").isdigit():
+        onde.append("coalesce(c.recebida_em, d.criada_em) > now() - %s * interval '1 day'")
+        args.append(min(3650, int(p["dias"])))
+    for palavra in p.get("q", "").split()[:6]:
+        onde.append(f"translate(lower(concat_ws(' ', d.pedido, array_to_string(d.codigos, ' '), d.itens::text, d.nota->>'pecas', c.observacao)), '{ACENTOS[0]}', '{ACENTOS[1]}') LIKE %s")
+        palavra = palavra[:60].lower().translate(str.maketrans(*ACENTOS))
+        args.append("%" + re.sub(r"([\\%_])", r"\\\1", palavra) + "%")
+    pagina = min(1000, int(p["pagina"])) if p.get("pagina", "").isdigit() else 0
+    filtro = f"{JUNCAO} WHERE {' AND '.join(onde)}"
+    linhas = await sql(
+        f"SELECT {COLUNAS}, c.observacao, (SELECT json_agg(json_build_object('id', m.id, 'mime', m.mime) ORDER BY m.criada_em) "
+        f"FROM midias m WHERE m.devolucao_id=d.id) AS midias {filtro} ORDER BY coalesce(c.recebida_em, d.criada_em) DESC, d.id DESC LIMIT %s OFFSET %s",
+        (*args, POR_PAGINA, pagina * POR_PAGINA))
+    total = await sql(f"SELECT count(*) AS n {filtro}", args, um=True)
+    usados = await sql("SELECT DISTINCT d.canal FROM devolucoes d JOIN midias m ON m.devolucao_id=d.id ORDER BY 1")
+    return saida({"devolucoes": linhas, "total": total["n"], "tem_mais": (pagina + 1) * POR_PAGINA < total["n"],
+                  "canais": [x["canal"] for x in usados], "estados": ESTADOS})
+
+
 async def api_resumo(req: Request):
     await usuario(req)
     dias = max(1, min(365, int(req.query_params.get("dias", "30")) if req.query_params.get("dias", "30").isdigit() else 30))
@@ -583,11 +672,12 @@ async def api_resumo(req: Request):
 
 async def api_csv(req: Request):
     await usuario(req)
-    linhas = await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, u.nome AS por {JUNCAO} ORDER BY d.criada_em DESC")
+    linhas = await sql(f"SELECT d.*, c.estado, c.causa, c.destino, c.faltando, c.observacao, c.recebida_em, c.registrada_em, u.nome AS por, "
+                       f"(SELECT count(*) FROM midias m WHERE m.devolucao_id=d.id) AS fotos {JUNCAO} ORDER BY d.criada_em DESC")
     s = io.StringIO()
     w = csv.writer(s, delimiter=";")
     w.writerow(["Canal", "Pedido", "Rastreio", "Aberta em", "Motivo", "Texto do comprador", "Produtos", "Valor", "Situação no canal", "Prazo",
-                "Nota de venda", "Recebida em", "Conferida por", "Estado", "Causa", "Destino", "Peças faltando", "Observação"])
+                "Nota de venda", "Recebida em", "Conferida por", "Estado", "Causa", "Destino", "Peças faltando", "Observação", "Fotos e vídeos", "Registrada no C Return"])
     brt = datetime.timezone(datetime.timedelta(hours=-3))
     dt = lambda v: v.astimezone(brt).strftime("%d/%m/%Y %H:%M") if v else ""  # noqa: E731
     # texto de comprador que começa com = + - @ viraria fórmula no Excel
@@ -597,7 +687,7 @@ async def api_csv(req: Request):
             x["canal"], x["pedido"], x["rastreio"], dt(x["criada_em"]), x["motivo"], x["texto_comprador"],
             ", ".join(f"{i['quantidade']}x {i['nome']}" for i in x["itens"]), str(x["valor"]).replace(".", ","), x["situacao_canal"], dt(x["prazo"]),
             (x["nota"] or {}).get("numero", ""), dt(x["recebida_em"]), x["por"] or "", ESTADOS.get(x["estado"], ""), CAUSAS.get(x["causa"], ""),
-            DESTINOS.get(x["destino"], ""), ", ".join(f"{i['quantidade']}x {i['nome']}" for i in x["faltando"] or []), x["observacao"] or ""]])
+            DESTINOS.get(x["destino"], ""), ", ".join(f"{i['quantidade']}x {i['nome']}" for i in x["faltando"] or []), x["observacao"] or "", x["fotos"], dt(x["registrada_em"])]])
     return Response("\ufeff" + s.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="devolucoes.csv"'})
 
@@ -659,6 +749,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
     Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
+    Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
     Route("/api/resumo", api_resumo), Route("/api/devolucoes.csv", api_csv),
     Mount("/static", StaticFiles(directory=BASE / "static")),

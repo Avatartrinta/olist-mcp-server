@@ -75,7 +75,7 @@ function moldura(aba, ...conteudo) {
   const bt = (id, texto) => h('button', { 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, texto);
   app.replaceChildren(
     h('header', { class: 'topo' }, h('h1', {}, 'Devoluções PLIAR'),
-      h('nav', {}, bt('receber', 'Receber'), bt('dados', 'Dados'), bt('conta', 'Conta'))),
+      h('nav', {}, bt('receber', 'Receber'), bt('fotos', 'Fotos'), bt('dados', 'Dados'), bt('conta', 'Conta'))),
     h('main', {}, ...conteudo));
 }
 const carregando = () => h('p', { class: 'vazio' }, 'Carregando');
@@ -88,10 +88,10 @@ function cartao(d) {
     h('span', { class: 'forte quebra' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
     h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null),
     d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
-    h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
+    h('span', { class: 'suave quebra' }, `${d.pedido || 'Sem pedido'} · ${reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
 }
-const ABAS = [['conferir', 'Para conferir'], ['responder', 'Responder no canal'], ['caminho', 'A caminho'], ['analise', 'Em análise pelo canal'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido']];
-const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', analise: 'Nenhum caso em análise pelo canal.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.' };
+const ABAS = [['conferir', 'Para conferir'], ['responder', 'Responder no canal'], ['caminho', 'A caminho'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido']];
+const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.' };
 
 async function telaReceber() {
   const vez = ++estado.vez;
@@ -130,10 +130,22 @@ function mostrarBusca(r, onde) {
     const v = r.venda;
     const b = h('button', { class: 'botao cheio', onclick: () => com(b, 'Registrando', async () => { location.hash = 'devolucao/' + (await api('nova', { pedido: v.pedido })).id; }) }, 'Receber esta devolução');
     onde.replaceChildren(h('section', { class: 'cartao', style: 'margin-bottom:1rem' }, h('h2', {}, 'Achei a venda, mas sem devolução aberta no canal'),
-      h('p', {}, `${v.canal}, pedido ${v.pedido}, nota ${v.numero}, ${reais(v.valor)}`), h('ul', {}, v.pecas.map(p => h('li', {}, `${p.quantidade}x ${p.nome}`))), b));
+      h('p', {}, `${v.canal}, pedido ${v.pedido}, ${v.numero ? `nota ${v.numero}, ` : ''}${reais(v.valor)}`), h('ul', {}, v.pecas.map(p => h('li', {}, `${p.quantidade}x ${p.nome}`))), b));
     return;
   }
-  onde.replaceChildren(h('p', { class: 'nota' }, r.aviso));
+  onde.replaceChildren(h('p', { class: 'nota' }, r.aviso), r.avulsa && receberAvulsa(r.avulsa));
+}
+// Pacote sem pedido identificado: a foto e o código ficam guardados mesmo assim.
+function receberAvulsa(a) {
+  const canal = h('select', { id: 'canal' }, h('option', { value: '' }, 'Escolha o canal'), a.canais.map(c => h('option', { value: c }, c)));
+  const b = h('button', { class: 'botao', style: 'margin-top:.8rem' }, 'Receber sem o pedido');
+  b.onclick = () => {
+    if (!canal.value) { avisar('Escolha o canal do pacote.'); return; }
+    com(b, 'Registrando', async () => { location.hash = 'devolucao/' + (await api('nova', { codigo: a.codigo, canal: canal.value })).id; });
+  };
+  return h('section', { class: 'cartao', style: 'margin-bottom:1rem' }, h('h2', {}, 'O pacote está na sua mão?'),
+    h('p', {}, 'Receba mesmo assim e fotografe a etiqueta e o produto. O código fica guardado: ', h('span', { class: 'forte quebra' }, a.codigo)),
+    h('label', { for: 'canal' }, 'Canal'), canal, b);
 }
 
 // ---------- câmera ----------
@@ -238,7 +250,7 @@ function desenharDetalhe(r) {
     if (!pendentes) { enviando.textContent = ''; salvar.disabled = false; }
   }
   const escolher = (texto, attrs) => h('label', { class: 'botao' }, texto, h('input', { type: 'file', onchange: enviar, 'aria-label': texto, ...attrs }));
-  const obs = h('textarea', { id: 'obs', rows: 3, maxlength: 2000 }); obs.value = c?.observacao || '';
+  const obs = h('textarea', { id: 'obs', placeholder: pecas.length ? '' : 'Escreva qual é o produto', rows: 3, maxlength: 2000 }); obs.value = c?.observacao || '';
   const blocoCausa = h('div', {}), blocoDestino = h('div', {});
   const PADRAO = { perfeito: ['comprador', 'venda'], errado: ['separacao', 'venda'], incompleto: ['nao_sei', 'analise'], avariado: ['transporte', 'analise'], trocado: ['comprador', 'analise'], vazio: ['nao_sei', 'nada'] };
   const pintar = () => {
@@ -248,16 +260,19 @@ function desenharDetalhe(r) {
   pintar();
   salvar.onclick = () => {
     if (!f.estado) { avisar('Marque o estado do produto.'); return; }
+    if (f.estado !== 'perfeito' && !fotos.children.length) { avisar('Tire pelo menos uma foto do problema antes de concluir.'); fotos.parentNode.scrollIntoView({ behavior: 'smooth' }); return; }
     com(salvar, 'Salvando', async () => {
       const n = await api(`devolucoes/${d.id}/conferir`, { ...f, observacao: obs.value, faltando: pecas.map((p, i) => ({ codigo: p.codigo, nome: p.nome, quantidade: falta[i] })).filter(p => p.quantidade) });
       avisar('Conferência salva.'); desenharDetalhe(n); scrollTo(0, 0);
     });
   };
   const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
+  const registro = c && d.canal === 'Amazon FBA Onsite' && h('button', { class: 'botao', style: 'margin-top:.6rem', onclick: () => com(registro, 'Salvando', async () => {
+    desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em })); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no C Return');
   moldura('receber',
-    h('p', {}, h('button', { class: 'botao', onclick: () => { location.hash = 'receber'; } }, 'Voltar')),
-    r.sugestao && h('div', { class: 'nota ' + (r.sugestao.tipo === 'contestar' ? 'urgente' : 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
-      r.sugestao.tipo === 'contestar' && d.prazo && new Date(d.prazo) > new Date() ? ` Prazo: ${hora(d.prazo)}.` : '')),
+    h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'receber') }, 'Voltar')),
+    r.sugestao && h('div', { class: 'nota ' + ({ contestar: 'urgente', registrar: '' }[r.sugestao.tipo] ?? 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
+      r.sugestao.tipo === 'contestar' && d.prazo && new Date(d.prazo) > new Date() ? ` Prazo: ${hora(d.prazo)}.` : ''), registro),
     h('div', { class: 'duas' },
       h('div', { class: 'pilha' },
         h('section', { class: 'cartao' },
@@ -267,13 +282,13 @@ function desenharDetalhe(r) {
           d.afeta_reputacao && h('p', {}, h('span', { class: 'etq urgente' }, 'Afeta a reputação')),
           d.fotos_comprador.length > 0 && h('div', {}, h('p', { class: 'suave' }, 'Fotos do comprador'), h('div', { class: 'fotos' }, d.fotos_comprador.map(u => h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, h('img', { src: u, alt: 'Foto enviada pelo comprador', loading: 'lazy', referrerpolicy: 'no-referrer' }))))),
           h('table', {}, h('tbody', {},
-            h('tr', {}, h('td', {}, 'Pedido'), h('td', {}, d.pedido)),
+            h('tr', {}, h('td', {}, 'Pedido'), h('td', {}, d.pedido || 'Não identificado')),
             d.rastreio && h('tr', {}, h('td', {}, 'Rastreio'), h('td', { class: 'quebra', style: 'white-space:normal' }, d.rastreio)),
             h('tr', {}, h('td', {}, 'Situação'), h('td', {}, ETAPA[d.etapa] || d.etapa)),
             h('tr', {}, h('td', {}, 'Valor'), h('td', {}, reais(d.valor))),
-            d.nota && h('tr', {}, h('td', {}, 'Nota de venda'), h('td', {}, d.nota.numero)))),
-          h('button', { class: 'botao', onclick: () => copiar(d.pedido) }, 'Copiar pedido')),
-        h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
+            d.nota?.numero && h('tr', {}, h('td', {}, 'Nota de venda'), h('td', {}, d.nota.numero)))),
+          d.pedido && h('button', { class: 'botao', onclick: () => copiar(d.pedido) }, 'Copiar pedido')),
+        pecas.length > 0 && h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
           h('p', { class: 'suave' }, 'Marque quantas estão faltando.'),
           h('ul', { class: 'pecas' }, pecas.map((p, i) => {
             const n = h('output', {}, String(falta[i]));
@@ -283,12 +298,56 @@ function desenharDetalhe(r) {
               h('div', { class: 'passo', style: 'flex:none' }, h('button', { 'aria-label': 'Menos uma faltando: ' + p.nome, onclick: () => muda(-1) }, '−'), n, h('button', { 'aria-label': 'Mais uma faltando: ' + p.nome, onclick: () => muda(1) }, '+')));
           })))),
       h('section', { class: 'cartao' },
-        h('h2', {}, 'Fotos e vídeo'), h('p', { class: 'suave' }, 'Mostre a etiqueta, o pacote fechado e o produto. Vídeo sem cortes vale mais na contestação.'),
+        h('h2', {}, 'Fotos e vídeo'), h('p', { class: 'suave' }, 'Mostre a etiqueta, o pacote fechado e o produto. Vídeo sem cortes vale mais na contestação. Se o produto não estiver perfeito, a foto é obrigatória.'),
         fotos, enviando,
         h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
         grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
         blocoCausa, blocoDestino,
         h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))));
+}
+
+// ---------- base de imagens ----------
+const busca = { estado: 'problema', canal: '', q: '', dias: '' };
+async function telaFotos() {
+  const vez = ++estado.vez;
+  let pagina = 0, pedido = 0;
+  const lista = h('ul', { class: 'lista' }), total = h('p', { class: 'suave', role: 'status' }), mais = h('button', { class: 'botao', style: 'margin:1rem auto;display:none' }, 'Mostrar mais');
+  const escolha = (id, rotulo, opcoes) => {
+    const s = h('select', { id, onchange: () => { busca[id] = s.value; carregar(true); } }, opcoes.map(([v, t]) => h('option', { value: v, selected: busca[id] === v }, t)));
+    return h('div', {}, h('label', { for: id }, rotulo), s);
+  };
+  const canal = h('div', {});
+  const q = h('input', { id: 'q', type: 'search', value: busca.q, placeholder: 'Produto, código ou pedido', enterkeyhint: 'search' });
+  let espera;
+  q.oninput = () => { clearTimeout(espera); espera = setTimeout(() => { busca.q = q.value.trim(); carregar(true); }, 350); };
+  const album = d => {
+    const nome = d.itens[0]?.nome || 'Produto não identificado', resto = d.midias.length - 4;
+    return h('li', { class: 'cartao album' }, h('div', { class: 'fotos' }, d.midias.slice(0, 4).map(miniatura)),
+      h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
+        h('span', { class: 'linha' }, h('span', { class: 'suave' }, d.canal), h('span', { class: 'etq' + (d.estado && d.estado !== 'perfeito' ? ' atencao' : '') }, ESTADO[d.estado] || 'Sem conferência')),
+        h('span', { class: 'forte quebra' }, nome),
+        d.observacao && h('span', { class: 'quebra' }, d.observacao),
+        h('span', { class: 'suave quebra' }, `${d.pedido || 'Sem pedido'} · ${data(d.recebida_em || d.criada_em)}`, d.conferida_por ? ` · ${d.conferida_por}` : '', resto > 0 ? ` · mais ${resto} ${resto === 1 ? 'arquivo' : 'arquivos'}` : '')));
+  };
+  async function carregar(doInicio) {
+    const este = ++pedido;
+    if (doInicio) pagina = 0;
+    try {
+      const r = await api('fotos?' + new URLSearchParams({ ...busca, pagina }));
+      if (vez !== estado.vez || este !== pedido) return;
+      if (doInicio) { lista.replaceChildren(); if (!canal.firstChild) canal.append(escolha('canal', 'Canal', [['', 'Todos'], ...r.canais.map(c => [c, c])])); }
+      lista.append(...r.devolucoes.map(album));
+      total.textContent = r.total ? `${r.total} ${r.total === 1 ? 'devolução com imagem' : 'devoluções com imagens'}` : 'Nenhuma imagem com esses filtros. As fotos tiradas na conferência aparecem aqui.';
+      mais.style.display = r.tem_mais ? 'block' : 'none';
+    } catch (e) { if (vez === estado.vez) total.textContent = e.message; }
+  }
+  mais.onclick = () => com(mais, 'Carregando', () => { pagina++; return carregar(false); });
+  moldura('fotos', h('h1', {}, 'Base de imagens'),
+    h('div', { class: 'filtros' }, h('div', {}, h('label', { for: 'q' }, 'Buscar'), q),
+      escolha('estado', 'Como chegou', [['problema', 'Com problema'], ...Object.entries(ESTADO), ['todas', 'Todas']]), canal,
+      escolha('dias', 'Período', [['', 'Todo o período'], ['7', '7 dias'], ['30', '30 dias'], ['90', '90 dias']])),
+    total, lista, mais);
+  await carregar(true);
 }
 
 // ---------- dados ----------
@@ -332,6 +391,7 @@ function irPara() {
   const [t, id] = location.hash.slice(1).split('/');
   scrollTo(0, 0);
   if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
+  else if (t === 'fotos') telaFotos();
   else if (t === 'dados') telaDados();
   else if (t === 'conta') telaConta();
   else telaReceber();

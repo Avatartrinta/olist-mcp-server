@@ -256,17 +256,37 @@ async def talvez(coro):
         return None
 
 
+def canal_olist(x: dict) -> str:
+    nome = (x.get("ecommerce") or {}).get("nome") or ""
+    return "Amazon envio próprio" if nome == "Amazon" else nome
+
+
+async def pedido_de_venda(pedido: str) -> dict | None:
+    """Venda sem nota no Olist (no FBA Classic quem emite é a Amazon): usa os itens do pedido."""
+    r = await olist_get("/pedidos", {"numeroPedidoEcommerce": pedido, "limit": 1})
+    achado = next((p for p in r.get("itens") or [] if (p.get("ecommerce") or {}).get("numeroPedidoEcommerce") == pedido), None)
+    if not achado:
+        return None
+    p = await olist_get(f"/pedidos/{achado['id']}")
+    return {
+        "id": None, "numero": "", "chave": "", "data": achado.get("dataCriacao"), "valor": float(achado.get("valor") or 0),
+        "canal": canal_olist(achado),
+        "pecas": [{"codigo": (i.get("produto") or {}).get("sku") or "", "nome": (i.get("produto") or {}).get("descricao") or "",
+                   "quantidade": i.get("quantidade") or 1} for i in p.get("itens") or []],
+    }
+
+
 async def nota_de_venda(pedido: str) -> dict | None:
     """Nota de venda e peças do pedido no Olist. Não devolve dados do comprador."""
     r = await olist_get("/notas", {"numeroPedidoEcommerce": pedido, "limit": 5})
     notas = [n for n in r.get("itens") or [] if n.get("tipo") == "S"]
     if not notas:
-        return None
+        return await pedido_de_venda(pedido)
     n = notas[0]
     return {
         "id": n.get("id"), "numero": str(n.get("numero") or ""), "chave": n.get("chaveAcesso") or "",
         "data": n.get("dataEmissao"), "valor": n.get("valor") or 0,
-        "canal": (n.get("ecommerce") or {}).get("nome") or "",
+        "canal": canal_olist(n),
         "pecas": [{"codigo": i.get("codigo") or "", "nome": i.get("descricao") or "",
                    "quantidade": i.get("quantidade") or 1} for i in n.get("itens") or []],
     }
