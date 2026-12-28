@@ -138,11 +138,21 @@ async def ml_get(caminho: str, params: dict | None = None) -> dict | list:
     raise CanalErro(f"erro {d['erro']}")
 
 
-async def olist_get(caminho: str, params: dict | None = None) -> dict:
-    d = await olist.ferramenta("chamar_api_tiny", {"metodo": "GET", "caminho": caminho, "params": params or {}})
-    if isinstance(d, dict) and d.get("erro"):
-        raise CanalErro(f"erro {d['erro']}")
-    return d
+async def olist_get(caminho: str, params: dict | None = None, esperas: tuple[int, ...] = (2,)) -> dict:
+    """GET no Olist. O limite de consultas é da conta inteira, dividido com o checkout de kits: no 429, espera e tenta de novo."""
+    for espera in (*esperas, None):
+        d = await olist.ferramenta("chamar_api_tiny", {"metodo": "GET", "caminho": caminho, "params": params or {}})
+        if not (isinstance(d, dict) and d.get("erro")):
+            return d
+        if d.get("status") != 429 or espera is None:
+            raise CanalErro(f"erro {d.get('status') or d['erro']}")
+        await asyncio.sleep(espera)
+
+
+async def olist_sem_pressa(caminho: str, params: dict | None = None) -> dict:
+    """Leitura de fundo: devagar, para não tomar a vez de quem está bipando pedido."""
+    await asyncio.sleep(1.5)
+    return await olist_get(caminho, params, (20, 60))
 
 
 # ---------- normalização ----------
@@ -305,7 +315,7 @@ async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date) -> list[
     """Notas de devolução de venda do período. Janelas longas dão timeout no Olist: usar até 10 dias."""
     achadas, pular = [], 0
     while True:
-        r = await olist_get("/notas", {"tipo": "E", "dataInicial": inicio.isoformat(), "dataFinal": fim.isoformat(), "limit": 40, "offset": pular})
+        r = await olist_sem_pressa("/notas", {"tipo": "E", "dataInicial": inicio.isoformat(), "dataFinal": fim.isoformat(), "limit": 40, "offset": pular})
         itens = r.get("itens") or []
         achadas += [{"id": n["id"], "numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""),
                      "emitida_em": n.get("dataEmissao") or None, "valor": n.get("valor") or 0}
@@ -317,12 +327,12 @@ async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date) -> list[
 
 async def venda_da_devolucao(id_nota: int) -> tuple[str, str]:
     """Chave da nota de venda referenciada e o número do pedido dela."""
-    obs = (await olist_get(f"/notas/{id_nota}")).get("observacoes") or ""
+    obs = (await olist_sem_pressa(f"/notas/{id_nota}")).get("observacoes") or ""
     chave = re.search(r"(?<!\d)\d{44}(?!\d)", obs)
     if not chave:
         return "", ""
     numero = int(chave[0][25:34])  # posições do número dentro da chave da NF-e
-    r = await olist_get("/notas", {"tipo": "S", "numero": numero, "limit": 5})
+    r = await olist_sem_pressa("/notas", {"tipo": "S", "numero": numero, "limit": 5})
     venda = next((n for n in r.get("itens") or [] if n.get("chaveAcesso") == chave[0]), {})
     return chave[0], str((venda.get("ecommerce") or {}).get("numeroPedidoEcommerce") or "")
 
