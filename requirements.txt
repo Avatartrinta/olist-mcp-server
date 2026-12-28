@@ -1,0 +1,4 @@
+starlette<1
+uvicorn<1
+httpx<1
+psycopg[binary,pool]>=3.2,<4

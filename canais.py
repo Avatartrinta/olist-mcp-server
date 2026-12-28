@@ -1,0 +1,251 @@
+"""Leitura das contas (Shopee, Mercado Livre e Olist) pelos servidores MCP da PLIAR.
+
+Só faz GET: nenhuma função daqui altera nada nos marketplaces nem no Olist.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import os
+
+import httpx
+
+UTC = datetime.timezone.utc
+
+
+class CanalErro(Exception):
+    pass
+
+
+class ClienteMCP:
+    """Chama ferramentas de um servidor MCP em HTTP com token Bearer."""
+
+    def __init__(self, nome: str, url: str, token: str):
+        self.nome, self.url, self.token = nome, url, token
+        self.sessao: str | None = None
+        self.iniciado = False
+        self.trava = asyncio.Lock()
+        self.http = httpx.AsyncClient(timeout=90)
+
+    @property
+    def configurado(self) -> bool:
+        return bool(self.url and self.token)
+
+    async def _post(self, corpo: dict) -> httpx.Response:
+        cab = {"Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream"}
+        if self.sessao:
+            cab["Mcp-Session-Id"] = self.sessao
+        return await self.http.post(self.url, json=corpo, headers=cab)
+
+    async def _iniciar(self) -> None:
+        self.sessao = None
+        r = await self._post({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "devolucoes", "version": "1"}}})
+        if r.status_code == 401:
+            raise CanalErro("token recusado")
+        if r.status_code >= 400:
+            raise CanalErro(f"servidor respondeu {r.status_code} ao iniciar")
+        self.sessao = r.headers.get("mcp-session-id")
+        await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.iniciado = True
+
+    @staticmethod
+    def _ler(texto: str) -> dict:
+        if texto.lstrip().startswith("{"):
+            return json.loads(texto)
+        for linha in texto.splitlines():
+            if linha.startswith("data:"):
+                d = json.loads(linha[5:])
+                if "result" in d or "error" in d:
+                    return d
+        raise CanalErro("resposta vazia")
+
+    async def ferramenta(self, nome: str, argumentos: dict) -> dict:
+        if not self.configurado:
+            raise CanalErro("sem token")
+        try:
+            async with self.trava:
+                for tentativa in range(3):
+                    if not self.iniciado:
+                        await self._iniciar()
+                    r = await self._post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                          "params": {"name": nome, "arguments": argumentos}})
+                    if r.status_code in (400, 404) and tentativa == 0:  # sessão expirou no servidor
+                        self.iniciado = False
+                        continue
+                    if r.status_code in (429, 502, 503) and tentativa < 2:
+                        await asyncio.sleep(3 * (tentativa + 1))
+                        continue
+                    break
+            if r.status_code == 401:
+                raise CanalErro("token recusado")
+            if r.status_code != 200:
+                raise CanalErro(f"servidor respondeu {r.status_code}")
+            d = self._ler(r.text)
+            if d.get("error"):
+                raise CanalErro(str(d["error"].get("message"))[:200])
+            res = d.get("result") or {}
+            texto = "".join(c.get("text", "") for c in res.get("content") or [])
+            if res.get("isError"):
+                raise CanalErro(texto[:200])
+            return json.loads(texto)
+        except httpx.HTTPError as e:
+            raise CanalErro(f"sem conexão ({type(e).__name__})") from e
+        except json.JSONDecodeError as e:
+            raise CanalErro("resposta ilegível") from e
+
+
+shopee = ClienteMCP("Shopee", os.environ.get("SHOPEE_MCP_URL", "https://shopee-mcp-production-eb61.up.railway.app/mcp"),
+                    os.environ.get("SHOPEE_MCP_TOKEN", ""))
+ml = ClienteMCP("Mercado Livre", os.environ.get("ML_MCP_URL", "https://ml-mcp-pliar-production.up.railway.app/mcp"),
+                os.environ.get("ML_MCP_TOKEN", ""))
+olist = ClienteMCP("Olist", os.environ.get("OLIST_MCP_URL", "https://olist-mcp-server-production.up.railway.app/mcp"),
+                   os.environ.get("OLIST_MCP_TOKEN", ""))
+
+
+async def shopee_get(caminho: str, params: dict) -> dict:
+    d = await shopee.ferramenta("chamar_api", {"path": caminho, "metodo": "GET", "params": params})
+    if d.get("error"):
+        raise CanalErro(f"{d.get('error')}: {d.get('message')}"[:200])
+    return d.get("response") or {}
+
+
+async def ml_get(caminho: str, params: dict | None = None) -> dict | list:
+    d = await ml.ferramenta("chamar_api_ml", {"metodo": "GET", "caminho": caminho, "params": params or {}})
+    if isinstance(d, dict) and d.get("erro"):
+        raise CanalErro(f"erro {d['erro']}")
+    return d
+
+
+async def olist_get(caminho: str, params: dict | None = None) -> dict:
+    d = await olist.ferramenta("chamar_api_tiny", {"metodo": "GET", "caminho": caminho, "params": params or {}})
+    if isinstance(d, dict) and d.get("erro"):
+        raise CanalErro(f"erro {d['erro']}")
+    return d
+
+
+# ---------- normalização ----------
+
+MOTIVO_SHOPEE = {
+    "CHANGE_MIND": ("arrependimento", "Arrependimento"),
+    "NOT_RECEIPT": ("nao_recebido", "Não recebeu o pedido"),
+    "ITEM_MISSING": ("faltando", "Item ou peça faltando"),
+    "WRONG_ITEM": ("errado", "Recebeu item errado"),
+    "DAMAGED_OTHERS": ("avariado", "Chegou avariado"),
+    "FUNCTIONAL_DMG": ("defeito", "Produto com defeito"),
+}
+MOTIVO_ML = {
+    "PDD9939": ("arrependimento", "Arrependimento"),
+    "PDD9944": ("errado", "Diferente do anúncio"),
+    "PDD9946": ("avariado", "Chegou quebrado"),
+    "PDD9952": ("faltando", "Faltam peças ou acessórios"),
+    "PDD9947": ("avariado", "Embalagem danificada"),
+}
+
+
+def ts(v) -> datetime.datetime | None:
+    if not v:
+        return None
+    if isinstance(v, (int, float)):
+        return datetime.datetime.fromtimestamp(v, UTC)
+    return datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+
+
+def normaliza_shopee(x: dict, entregue: bool = False) -> dict:
+    grupo, motivo = MOTIVO_SHOPEE.get(x.get("reason") or "", ("outro", x.get("reason") or "Outro"))
+    situacao = x.get("status") or ""
+    rastreio = x.get("tracking_number") or ""
+    # return_solution 1 = só reembolso, o produto não volta
+    volta = bool(x.get("needs_logistics")) and x.get("return_solution") != 1
+    prazo = ts(x.get("return_seller_due_date"))
+    if situacao == "REQUESTED":
+        etapa, prazo = "responder", ts(x.get("due_date"))
+    elif situacao == "CANCELLED" or not volta:
+        etapa, prazo = "sem_retorno", None
+    elif entregue:
+        etapa = "chegou"
+    else:
+        etapa = "caminho"
+    return {
+        "canal": "Shopee", "chave": str(x["return_sn"]), "pedido": str(x.get("order_sn") or ""),
+        "codigos": [c for c in (rastreio, str(x["return_sn"]), str(x.get("order_sn") or "")) if c],
+        "rastreio": rastreio, "grupo_motivo": grupo, "motivo": motivo,
+        "texto_comprador": x.get("text_reason") or "", "situacao_canal": situacao,
+        "valor": x.get("refund_amount") or 0, "prazo": prazo, "etapa": etapa,
+        "afeta_reputacao": None, "criada_em": ts(x.get("create_time")), "canal_em": ts(x.get("update_time")),
+        "itens": [{"nome": i.get("name"), "sku": i.get("variation_sku") or i.get("item_sku") or "",
+                   "quantidade": i.get("amount") or 1, "imagem": (i.get("images") or [None])[0]}
+                  for i in x.get("item") or []],
+        "fotos_comprador": [u for u in x.get("image") or [] if str(u).startswith("https://")],
+    }
+
+
+def acoes_vendedor(c: dict) -> list[dict]:
+    return [a for p in c.get("players") or [] if p.get("role") == "respondent" for a in p.get("available_actions") or []]
+
+
+def normaliza_ml(c: dict, retorno: dict | None, detalhe: dict | None, pedido: dict | None, reputacao: dict | None) -> dict:
+    rid = c.get("reason_id") or ""
+    grupo, motivo = MOTIVO_ML.get(rid, ("nao_recebido", "Não recebeu o pedido") if rid.startswith("PNR") else ("outro", "Outro motivo"))
+    acoes = acoes_vendedor(c)
+    prazo_rev = next((a.get("due_date") for a in acoes if a.get("action") == "return_review_ok"), None)
+    prazo_out = min((a["due_date"] for a in acoes if a.get("due_date") and a.get("mandatory")), default=None)
+    envios = [s for s in (retorno or {}).get("shipments") or []]
+    para_ca = [s for s in envios if (s.get("destination") or {}).get("name") == "seller_address"]
+    situacao = (retorno or {}).get("status") or c.get("status") or ""
+    prazo = None
+    if para_ca:
+        entregue = any(s.get("status") == "delivered" for s in para_ca)
+        morto = situacao in ("cancelled", "expired", "failed", "not_delivered")
+        etapa = "chegou" if entregue else "sem_retorno" if morto else "caminho"
+        prazo = ts(prazo_rev) if entregue else None
+    elif envios:
+        etapa = "armazem"
+    elif c.get("status") == "opened" and prazo_out:
+        etapa, prazo = "responder", ts(prazo_out)
+    else:
+        etapa = "sem_retorno"
+    pedido = pedido or {}
+    num = str(pedido.get("id") or c.get("resource_id") or "")
+    codigos = [num, str(c["id"]), str(pedido.get("pack_id") or ""), str((pedido.get("shipping") or {}).get("id") or "")]
+    for s in envios:
+        codigos += [str(s.get("shipment_id") or ""), s.get("tracking_number") or ""]
+    return {
+        "canal": "Mercado Livre", "chave": str(c["id"]), "pedido": num,
+        "codigos": [x for x in dict.fromkeys(codigos) if x],
+        "rastreio": next((s.get("tracking_number") for s in envios if s.get("tracking_number")), "") or "",
+        "grupo_motivo": grupo, "motivo": motivo, "texto_comprador": (detalhe or {}).get("problem") or "",
+        "situacao_canal": situacao, "valor": pedido.get("total_amount") or 0, "prazo": prazo, "etapa": etapa,
+        "afeta_reputacao": {"affected": True, "not_affected": False}.get((reputacao or {}).get("affects_reputation")),
+        "criada_em": ts(c.get("date_created")), "canal_em": ts(c.get("last_updated")),
+        "itens": [{"nome": (i.get("item") or {}).get("title"), "sku": (i.get("item") or {}).get("seller_sku") or "",
+                   "quantidade": i.get("quantity") or 1, "imagem": None} for i in pedido.get("order_items") or []],
+        "fotos_comprador": [],
+    }
+
+
+async def talvez(coro):
+    """Dado complementar: se falhar, segue sem ele."""
+    try:
+        return await coro
+    except CanalErro:
+        return None
+
+
+async def nota_de_venda(pedido: str) -> dict | None:
+    """Nota de venda e peças do pedido no Olist. Não devolve dados do comprador."""
+    r = await olist_get("/notas", {"numeroPedidoEcommerce": pedido, "limit": 5})
+    notas = [n for n in r.get("itens") or [] if n.get("tipo") == "S"]
+    if not notas:
+        return None
+    n = notas[0]
+    return {
+        "id": n.get("id"), "numero": str(n.get("numero") or ""), "chave": n.get("chaveAcesso") or "",
+        "data": n.get("dataEmissao"), "valor": n.get("valor") or 0,
+        "canal": (n.get("ecommerce") or {}).get("nome") or "",
+        "pecas": [{"codigo": i.get("codigo") or "", "nome": i.get("descricao") or "",
+                   "quantidade": i.get("quantidade") or 1} for i in n.get("itens") or []],
+    }

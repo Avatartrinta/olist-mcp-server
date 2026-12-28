@@ -1,0 +1,340 @@
+'use strict';
+const app = document.getElementById('app');
+const estado = { usuario: null, filtro: 'conferir', dias: 30, vez: 0 };
+
+// Monta elementos com texto puro: nada que vem do marketplace vira HTML.
+function h(tag, props, ...filhos) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'class') e.className = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const f of filhos.flat(3)) if (f !== null && f !== undefined && f !== false) e.append(f);
+  return e;
+}
+let tempoAviso;
+function avisar(texto) {
+  const a = document.getElementById('aviso');
+  a.textContent = texto; a.className = 'on';
+  clearTimeout(tempoAviso); tempoAviso = setTimeout(() => { a.className = ''; }, 4500);
+}
+async function api(caminho, corpo) {
+  let r;
+  try {
+    r = await fetch('/api/' + caminho, corpo === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corpo) });
+  } catch { throw new Error('Sem internet. Confira a conexão.'); }
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401 && caminho !== 'entrar') { estado.usuario = null; telaEntrar(); }
+  if (!r.ok) throw new Error(d.erro || 'Algo falhou. Tente de novo.');
+  return d;
+}
+// Desliga o botão enquanto trabalha e mostra o erro em português.
+async function com(botao, texto, fn) {
+  const antes = botao.textContent;
+  botao.disabled = true; if (texto) botao.textContent = texto;
+  try { return await fn(); } catch (e) { avisar(e.message); } finally { botao.disabled = false; botao.textContent = antes; }
+}
+const TZ = 'America/Sao_Paulo';
+const fData = new Intl.DateTimeFormat('pt-BR', { timeZone: TZ, day: '2-digit', month: '2-digit' });
+const fHora = new Intl.DateTimeFormat('pt-BR', { timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+const data = v => v ? fData.format(new Date(v)) : '';
+const hora = v => v ? fHora.format(new Date(v)).replace(',', ' às') : '';
+const reais = v => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const ETAPA = { caminho: 'A caminho', chegou: 'Entregue na Pliar', responder: 'Responder no canal', armazem: 'Vai para o armazém do canal', sem_retorno: 'Produto não volta' };
+const ESTADO = { perfeito: 'Perfeito', errado: 'Produto errado', incompleto: 'Incompleto', avariado: 'Avariado', trocado: 'Usado ou trocado', vazio: 'Pacote vazio' };
+
+function prazoEtq(d) {
+  if (!d.prazo) return null;
+  const falta = new Date(d.prazo) - Date.now();
+  if (falta < 0) return h('span', { class: 'etq atencao' }, 'Venceu ' + data(d.prazo));
+  return h('span', { class: 'etq' + (falta < 864e5 * 1.5 ? ' urgente' : '') }, 'Até ' + hora(d.prazo));
+}
+
+// ---------- acesso ----------
+function telaEntrar() {
+  const codigo = new URLSearchParams(location.hash.slice(1)).get('primeiro');
+  const nome = h('input', { id: 'nome', autocomplete: 'username', required: true, maxlength: 40 });
+  const senha = h('input', { id: 'senha', type: 'password', autocomplete: codigo ? 'new-password' : 'current-password', required: true, minlength: codigo ? 6 : null });
+  const b = h('button', { class: 'botao cheio grande', style: 'margin-top:1rem' }, codigo ? 'Criar meu acesso' : 'Entrar');
+  app.replaceChildren(h('main', { class: 'entrada' }, h('form', {
+    class: 'cartao', onsubmit: ev => {
+      ev.preventDefault();
+      com(b, 'Entrando', async () => {
+        estado.usuario = await api(codigo ? 'primeiro' : 'entrar', { nome: nome.value, senha: senha.value, codigo });
+        history.replaceState(null, '', '/'); irPara();
+      });
+    } },
+    h('h1', {}, 'Devoluções PLIAR'),
+    codigo && h('p', { class: 'suave' }, 'Primeiro acesso: escolha seu nome e uma senha de pelo menos 6 caracteres.'),
+    h('label', { for: 'nome' }, 'Nome'), nome, h('label', { for: 'senha' }, 'Senha'), senha, b)));
+}
+
+function moldura(aba, ...conteudo) {
+  const bt = (id, texto) => h('button', { 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, texto);
+  app.replaceChildren(
+    h('header', { class: 'topo' }, h('h1', {}, 'Devoluções PLIAR'),
+      h('nav', {}, bt('receber', 'Receber'), bt('dados', 'Dados'), bt('conta', 'Conta'))),
+    h('main', {}, ...conteudo));
+}
+const carregando = () => h('p', { class: 'vazio' }, 'Carregando');
+
+// ---------- lista ----------
+function cartao(d) {
+  const it = d.itens[0];
+  return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
+    h('span', { class: 'linha' }, h('span', { class: 'suave' }, d.canal), d.estado ? h('span', { class: 'etq' }, ESTADO[d.estado]) : prazoEtq(d)),
+    h('span', { class: 'forte quebra' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
+    h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null),
+    d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
+    h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
+}
+const ABAS = [['conferir', 'Para conferir'], ['responder', 'Responder no canal'], ['caminho', 'A caminho'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido']];
+const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.' };
+
+async function telaReceber() {
+  const vez = ++estado.vez;
+  const corpo = h('div', {}, carregando());
+  const campo = h('input', { id: 'codigo', placeholder: 'Número do pedido ou código da etiqueta', autocomplete: 'off', autocapitalize: 'characters', enterkeyhint: 'search', 'aria-label': 'Número do pedido ou código da etiqueta' });
+  const ok = h('button', { class: 'botao' }, 'Buscar');
+  const resultado = h('div', {});
+  const buscar = codigo => com(ok, 'Buscando', async () => { resultado.replaceChildren(); mostrarBusca(await api('buscar', { codigo }), resultado); });
+  moldura('receber',
+    h('section', { class: 'ler' },
+      h('button', { class: 'botao cheio grande', onclick: () => abrirCamera(c => { campo.value = c.slice(0, 200); buscar(c); }) }, 'Bipar etiqueta'),
+      h('form', { onsubmit: ev => { ev.preventDefault(); if (campo.value.trim()) buscar(campo.value); } }, campo, ok)),
+    resultado, corpo);
+  if (matchMedia('(pointer:fine)').matches) campo.focus(); // no computador o leitor USB digita direto aqui
+  await carregarLista(corpo, vez);
+}
+async function carregarLista(corpo, vez) {
+  try {
+    const d = await api('devolucoes?filtro=' + estado.filtro);
+    if (vez !== estado.vez) return;
+    estado.usuario = d.usuario;
+    const avisos = d.canais.filter(c => !c.ligado || c.erro).map(c => h('p', { class: 'nota' }, c.ligado
+      ? `${c.canal}: a última leitura falhou (${c.erro}). ${c.ultimo_ok ? 'Os dados são de ' + hora(c.ultimo_ok) + '.' : ''}`
+      : c.canal === 'Olist' ? 'Olist ainda não está ligado: a lista de peças e a busca por pedido não aparecem.' : `${c.canal} ainda não está ligado: as devoluções desse canal não aparecem.`));
+    const lendo = d.canais.filter(c => c.ligado && !c.erro && !c.ultimo_ok && c.canal !== 'Olist').map(c => h('p', { class: 'nota boa' }, `Lendo as devoluções de ${c.canal} pela primeira vez. Leva alguns minutos.`));
+    corpo.replaceChildren(...avisos, ...lendo,
+      h('div', { class: 'abas', role: 'group', 'aria-label': 'Filtro' }, ABAS.map(([k, t]) =>
+        h('button', { 'aria-pressed': String(estado.filtro === k), onclick: () => { estado.filtro = k; carregarLista(corpo, vez); } }, `${t} (${d.contagem[k]})`))),
+      d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(cartao)) : h('p', { class: 'vazio' }, VAZIO[estado.filtro]));
+  } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
+}
+function mostrarBusca(r, onde) {
+  if (r.devolucoes.length === 1) { location.hash = 'devolucao/' + r.devolucoes[0].id; return; }
+  if (r.devolucoes.length) { onde.replaceChildren(h('h2', {}, 'Este código tem mais de uma devolução'), h('ul', { class: 'lista', style: 'margin-bottom:1rem' }, r.devolucoes.map(cartao))); return; }
+  if (r.venda) {
+    const v = r.venda;
+    const b = h('button', { class: 'botao cheio', onclick: () => com(b, 'Registrando', async () => { location.hash = 'devolucao/' + (await api('nova', { pedido: v.pedido })).id; }) }, 'Receber esta devolução');
+    onde.replaceChildren(h('section', { class: 'cartao', style: 'margin-bottom:1rem' }, h('h2', {}, 'Achei a venda, mas sem devolução aberta no canal'),
+      h('p', {}, `${v.canal}, pedido ${v.pedido}, nota ${v.numero}, ${reais(v.valor)}`), h('ul', {}, v.pecas.map(p => h('li', {}, `${p.quantidade}x ${p.nome}`))), b));
+    return;
+  }
+  onde.replaceChildren(h('p', { class: 'nota' }, r.aviso));
+}
+
+// ---------- câmera ----------
+async function abrirCamera(aoLer) {
+  if (!navigator.mediaDevices?.getUserMedia) { avisar('Este navegador não abre a câmera. Digite o número do pedido.'); return; }
+  const video = h('video', { playsinline: true, muted: true, autoplay: true });
+  video.muted = true;
+  let fluxo, leitor, vivo = true;
+  const fechar = () => { vivo = false; leitor?.reset(); fluxo?.getTracks().forEach(t => t.stop()); tela.remove(); removeEventListener('hashchange', fechar); };
+  const tela = h('div', { class: 'camera', role: 'dialog', 'aria-label': 'Câmera' }, video, h('div', { class: 'mira' }),
+    h('p', {}, 'Aponte para o código de barras ou QR da etiqueta'), h('button', { class: 'botao', onclick: fechar }, 'Fechar'));
+  document.body.append(tela); addEventListener('hashchange', fechar);
+  const leu = c => { if (!vivo || !c || c.trim().length < 6) return; fechar(); navigator.vibrate?.(80); aoLer(c); };
+  try {
+    fluxo = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if (!vivo) { fluxo.getTracks().forEach(t => t.stop()); return; }
+    video.srcObject = fluxo; await video.play();
+  } catch (e) {
+    fechar(); avisar(e.name === 'NotAllowedError' ? 'Libere a câmera para este site nas configurações do navegador.' : 'Não consegui abrir a câmera. Digite o número do pedido.'); return;
+  }
+  const FORMATOS = ['qr_code', 'code_128', 'code_39', 'ean_13', 'itf', 'data_matrix', 'pdf417'];
+  try {
+    if ('BarcodeDetector' in window) {
+      const tem = await BarcodeDetector.getSupportedFormats();
+      if (tem.includes('code_128') && tem.includes('qr_code')) {
+        const det = new BarcodeDetector({ formats: FORMATOS.filter(f => tem.includes(f)) });
+        while (vivo) {
+          const achados = await det.detect(video).catch(() => []);
+          if (achados.length) leu((achados.find(a => a.format === 'qr_code' && a.rawValue.includes('"id"')) || achados[0]).rawValue);
+          await new Promise(r => setTimeout(r, 180));
+        }
+        return;
+      }
+    }
+    // iPhone e navegadores sem leitor próprio
+    if (!window.ZXing) await new Promise((ok, erro) => { const s = h('script', { src: '/static/zxing.min.js', onload: ok, onerror: erro }); document.head.append(s); });
+    const Z = window.ZXing;
+    const dicas = new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.QR_CODE, Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.ITF, Z.BarcodeFormat.DATA_MATRIX]], [Z.DecodeHintType.TRY_HARDER, true]]);
+    leitor = new Z.MultiFormatReader(); leitor.setHints(dicas);
+    const tela2 = document.createElement('canvas');
+    while (vivo) {
+      if (video.videoWidth) {
+        const e = Math.min(1, 1280 / video.videoWidth);
+        tela2.width = video.videoWidth * e; tela2.height = video.videoHeight * e;
+        tela2.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, tela2.width, tela2.height);
+        try { leu(leitor.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(tela2)))).getText()); } catch { /* nada neste quadro */ }
+      }
+      await new Promise(r => setTimeout(r, 150));
+    }
+  } catch { if (vivo) { fechar(); avisar('O leitor não abriu. Digite o número do pedido.'); } }
+}
+
+// ---------- conferência ----------
+async function reduzirFoto(arq) {
+  if (!arq.type.startsWith('image/')) return arq;
+  try {
+    const img = await createImageBitmap(arq, { imageOrientation: 'from-image' });
+    const e = Math.min(1, 1920 / Math.max(img.width, img.height));
+    const c = h('canvas', { width: Math.round(img.width * e), height: Math.round(img.height * e) });
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return await new Promise(r => c.toBlob(b => r(b || arq), 'image/jpeg', .85));
+  } catch { return arq; }
+}
+const miniatura = m => h('a', { href: '/midia/' + m.id, target: '_blank', rel: 'noopener' }, m.mime.startsWith('video/')
+  ? h('video', { src: '/midia/' + m.id + '#t=0.1', preload: 'metadata', muted: true, playsinline: true }) : h('img', { src: '/midia/' + m.id, alt: 'Foto da devolução', loading: 'lazy' }));
+
+function grupo(nome, titulo, opcoes, marcado, aoMudar) {
+  return h('fieldset', { class: 'opcoes' }, h('legend', {}, titulo), Object.entries(opcoes).map(([k, t]) =>
+    h('label', {}, h('input', { type: 'radio', name: nome, value: k, checked: marcado === k, onchange: () => aoMudar(k) }), h('span', {}, t))));
+}
+
+async function telaDetalhe(id) {
+  const vez = ++estado.vez;
+  moldura('receber', carregando());
+  let r;
+  try { r = await api('devolucoes/' + id); } catch (e) { if (vez === estado.vez) moldura('receber', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez === estado.vez) desenharDetalhe(r);
+}
+function desenharDetalhe(r) {
+  const d = r.devolucao, c = r.conferencia;
+  const f = { estado: c?.estado, causa: c?.causa, destino: c?.destino };
+  const pecas = d.nota?.pecas?.length ? d.nota.pecas.map(p => ({ codigo: p.codigo, nome: p.nome, quantidade: p.quantidade }))
+    : d.itens.map(i => ({ codigo: i.sku, nome: i.nome, quantidade: i.quantidade, imagem: i.imagem }));
+  const falta = pecas.map(p => (c?.faltando || []).find(x => x.codigo === p.codigo && x.nome === p.nome)?.quantidade || 0);
+  const fotos = h('div', { class: 'fotos' }, r.midias.map(miniatura));
+  const enviando = h('p', { class: 'suave', role: 'status' });
+  let pendentes = 0;
+  const salvar = h('button', { class: 'botao cheio grande' }, c ? 'Salvar alterações' : 'Concluir conferência');
+  async function enviar(ev) {
+    const arqs = [...ev.target.files]; ev.target.value = '';
+    pendentes += arqs.length; salvar.disabled = true;
+    for (const a of arqs) {
+      enviando.textContent = `Enviando ${pendentes} ${pendentes === 1 ? 'arquivo' : 'arquivos'}. Não feche a tela.`;
+      try {
+        const x = await fetch(`/api/devolucoes/${d.id}/midia`, { method: 'POST', headers: { 'X-Devolucoes': '1', 'Content-Type': 'application/octet-stream' }, body: await reduzirFoto(a) });
+        const j = await x.json().catch(() => ({}));
+        if (!x.ok) throw new Error(j.erro || 'O arquivo não subiu.');
+        fotos.append(miniatura(j));
+      } catch (e) { avisar(e instanceof TypeError ? 'Sem internet: o arquivo não subiu. Envie de novo.' : e.message); }
+      pendentes--;
+    }
+    if (!pendentes) { enviando.textContent = ''; salvar.disabled = false; }
+  }
+  const escolher = (texto, attrs) => h('label', { class: 'botao' }, texto, h('input', { type: 'file', onchange: enviar, 'aria-label': texto, ...attrs }));
+  const obs = h('textarea', { id: 'obs', rows: 3, maxlength: 2000 }); obs.value = c?.observacao || '';
+  const blocoCausa = h('div', {}), blocoDestino = h('div', {});
+  const PADRAO = { perfeito: ['comprador', 'venda'], errado: ['separacao', 'venda'], incompleto: ['nao_sei', 'analise'], avariado: ['transporte', 'analise'], trocado: ['comprador', 'analise'], vazio: ['nao_sei', 'nada'] };
+  const pintar = () => {
+    blocoCausa.replaceChildren(grupo('causa', 'Causa real', r.opcoes.causas, f.causa, v => { f.causa = v; }));
+    blocoDestino.replaceChildren(grupo('destino', 'Destino do produto', r.opcoes.destinos, f.destino, v => { f.destino = v; }));
+  };
+  pintar();
+  salvar.onclick = () => {
+    if (!f.estado) { avisar('Marque o estado do produto.'); return; }
+    com(salvar, 'Salvando', async () => {
+      const n = await api(`devolucoes/${d.id}/conferir`, { ...f, observacao: obs.value, faltando: pecas.map((p, i) => ({ codigo: p.codigo, nome: p.nome, quantidade: falta[i] })).filter(p => p.quantidade) });
+      avisar('Conferência salva.'); desenharDetalhe(n); scrollTo(0, 0);
+    });
+  };
+  const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
+  moldura('receber',
+    h('p', {}, h('button', { class: 'botao', onclick: () => { location.hash = 'receber'; } }, 'Voltar')),
+    r.sugestao && h('div', { class: 'nota ' + (r.sugestao.tipo === 'contestar' ? 'urgente' : 'boa') }, h('strong', {}, `Conferida por ${c.conferida_por} em ${hora(c.recebida_em)}`), h('p', {}, r.sugestao.texto,
+      r.sugestao.tipo === 'contestar' && d.prazo && new Date(d.prazo) > new Date() ? ` Prazo: ${hora(d.prazo)}.` : '')),
+    h('div', { class: 'duas' },
+      h('div', { class: 'pilha' },
+        h('section', { class: 'cartao' },
+          h('div', { class: 'linha' }, h('span', { class: 'suave' }, d.canal), prazoEtq(d)),
+          h('h1', { style: 'margin:.3rem 0' }, d.motivo),
+          d.texto_comprador && h('p', { class: 'quebra' }, d.texto_comprador),
+          d.afeta_reputacao && h('p', {}, h('span', { class: 'etq urgente' }, 'Afeta a reputação')),
+          d.fotos_comprador.length > 0 && h('div', {}, h('p', { class: 'suave' }, 'Fotos do comprador'), h('div', { class: 'fotos' }, d.fotos_comprador.map(u => h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, h('img', { src: u, alt: 'Foto enviada pelo comprador', loading: 'lazy', referrerpolicy: 'no-referrer' }))))),
+          h('table', {}, h('tbody', {},
+            h('tr', {}, h('td', {}, 'Pedido'), h('td', {}, d.pedido)),
+            d.rastreio && h('tr', {}, h('td', {}, 'Rastreio'), h('td', { class: 'quebra', style: 'white-space:normal' }, d.rastreio)),
+            h('tr', {}, h('td', {}, 'Situação'), h('td', {}, ETAPA[d.etapa] || d.etapa)),
+            h('tr', {}, h('td', {}, 'Valor'), h('td', {}, reais(d.valor))),
+            d.nota && h('tr', {}, h('td', {}, 'Nota de venda'), h('td', {}, d.nota.numero)))),
+          h('button', { class: 'botao', onclick: () => copiar(d.pedido) }, 'Copiar pedido')),
+        h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
+          h('p', { class: 'suave' }, 'Marque quantas estão faltando.'),
+          h('ul', { class: 'pecas' }, pecas.map((p, i) => {
+            const n = h('output', {}, String(falta[i]));
+            const muda = q => { falta[i] = Math.max(0, Math.min(Number(p.quantidade), falta[i] + q)); n.textContent = falta[i]; };
+            return h('li', {}, p.imagem && h('img', { src: p.imagem, alt: '', referrerpolicy: 'no-referrer' }),
+              h('div', { class: 'quebra' }, h('span', { class: 'forte' }, `${p.quantidade}x `), p.nome, p.codigo && h('div', { class: 'suave' }, p.codigo)),
+              h('div', { class: 'passo', style: 'flex:none' }, h('button', { 'aria-label': 'Menos uma faltando: ' + p.nome, onclick: () => muda(-1) }, '−'), n, h('button', { 'aria-label': 'Mais uma faltando: ' + p.nome, onclick: () => muda(1) }, '+')));
+          })))),
+      h('section', { class: 'cartao' },
+        h('h2', {}, 'Fotos e vídeo'), h('p', { class: 'suave' }, 'Mostre a etiqueta, o pacote fechado e o produto. Vídeo sem cortes vale mais na contestação.'),
+        fotos, enviando,
+        h('div', { class: 'arquivos', style: 'margin-bottom:1.2rem' }, escolher('Tirar foto', { accept: 'image/*', capture: 'environment' }), escolher('Gravar vídeo', { accept: 'video/*', capture: 'environment' }), escolher('Escolher arquivos', { accept: 'image/*,video/*', multiple: true })),
+        grupo('estado', 'Como o produto chegou', r.opcoes.estados, f.estado, v => { f.estado = v; [f.causa, f.destino] = PADRAO[v]; pintar(); }),
+        blocoCausa, blocoDestino,
+        h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))));
+}
+
+// ---------- dados ----------
+async function telaDados() {
+  const vez = ++estado.vez;
+  moldura('dados', carregando());
+  let r;
+  try { r = await api('resumo?dias=' + estado.dias); } catch (e) { if (vez === estado.vez) moldura('dados', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const tab = (titulo, linhas, vazio) => h('section', { class: 'cartao' }, h('h2', {}, titulo), linhas.length ? h('table', {}, h('tbody', {}, linhas.map(l =>
+    h('tr', {}, h('td', { class: 'quebra' }, l.nome), h('td', {}, h('span', { class: 'forte' }, String(l.total)), h('span', { class: 'suave' }, ' · ' + reais(l.valor))))))) : h('p', { class: 'suave' }, vazio));
+  moldura('dados',
+    h('div', { class: 'linha', style: 'flex-wrap:wrap;margin-bottom:1rem;align-items:center' }, h('h1', {}, `${r.total} devoluções em ${r.dias} dias`), h('a', { class: 'botao', style: 'text-decoration:none', href: '/api/devolucoes.csv', download: 'devolucoes.csv' }, 'Baixar planilha')),
+    h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaDados(); } }, `${n} dias`))),
+    h('div', { class: 'lista' }, tab('Por canal', r.canal, 'Sem devoluções no período.'), tab('Por motivo', r.motivo, 'Sem devoluções no período.'), tab('Por causa real', r.causa, 'Aparece depois das primeiras conferências.'), tab('Por produto', r.produto, 'Sem devoluções no período.')));
+}
+
+// ---------- conta ----------
+async function telaConta() {
+  const vez = ++estado.vez;
+  if (!estado.usuario) { try { estado.usuario = (await api('devolucoes')).usuario; } catch { return; } }
+  const sair = h('button', { class: 'botao', onclick: () => com(sair, 'Saindo', async () => { await api('sair', {}); estado.usuario = null; history.replaceState(null, '', '/'); telaEntrar(); }) }, 'Sair');
+  const equipe = h('div', {});
+  moldura('conta', h('div', { class: 'pilha', style: 'max-width:560px' }, h('section', { class: 'cartao' }, h('h2', {}, estado.usuario.nome), sair), equipe));
+  if (!estado.usuario.admin) return;
+  const pintar = r => {
+    const nome = h('input', { id: 'n', required: true, maxlength: 40, autocomplete: 'off' }), senha = h('input', { id: 's', required: true, minlength: 6, autocomplete: 'off' });
+    const b = h('button', { class: 'botao cheio', style: 'margin-top:1rem' }, 'Criar acesso');
+    equipe.replaceChildren(h('section', { class: 'cartao' }, h('h2', {}, 'Equipe'), h('table', {}, h('tbody', {}, r.equipe.map(p => {
+      const bt = h('button', { class: 'botao', onclick: () => com(bt, 'Salvando', async () => pintar(await api('equipe', { id: p.id, ativo: !p.ativo }))) }, p.ativo ? 'Desativar' : 'Reativar');
+      return h('tr', {}, h('td', {}, p.nome), h('td', {}, p.admin ? 'Administrador' : bt));
+    }))),
+    h('form', { onsubmit: ev => { ev.preventDefault(); com(b, 'Criando', async () => { pintar(await api('equipe', { nome: nome.value, senha: senha.value })); avisar('Acesso criado. Passe o nome e a senha para a pessoa.'); }); } },
+      h('label', { for: 'n' }, 'Nome da pessoa'), nome, h('label', { for: 's' }, 'Senha para ela entrar'), senha, b)));
+  };
+  try { const r = await api('equipe'); if (vez === estado.vez) pintar(r); } catch (e) { avisar(e.message); }
+}
+
+function irPara() {
+  if (location.hash.startsWith('#primeiro=')) { telaEntrar(); return; }
+  const [t, id] = location.hash.slice(1).split('/');
+  scrollTo(0, 0);
+  if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
+  else if (t === 'dados') telaDados();
+  else if (t === 'conta') telaConta();
+  else telaReceber();
+}
+addEventListener('hashchange', irPara);
+irPara();
