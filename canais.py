@@ -9,6 +9,7 @@ import asyncio
 import datetime
 import json
 import os
+import re
 
 import httpx
 
@@ -19,11 +20,16 @@ class CanalErro(Exception):
     pass
 
 
+def limpar_token(v: str) -> str:
+    """Tira o que costuma vir junto ao colar do painel: espaços, aspas ou o nome da variável."""
+    return re.sub(r"^MCP_(SECRET|TOKEN)\s*=", "", v.strip()).strip().strip("\"'")
+
+
 class ClienteMCP:
     """Chama ferramentas de um servidor MCP em HTTP com token Bearer."""
 
     def __init__(self, nome: str, url: str, token: str):
-        self.nome, self.url, self.token = nome, url, token
+        self.nome, self.url, self.token = nome, url, limpar_token(token)
         self.sessao: str | None = None
         self.iniciado = False
         self.trava = asyncio.Lock()
@@ -45,6 +51,9 @@ class ClienteMCP:
             "protocolVersion": "2025-03-26", "capabilities": {},
             "clientInfo": {"name": "devolucoes", "version": "1"}}})
         if r.status_code == 401:
+            # pistas para achar o erro sem mostrar o token
+            print(f"{self.nome}: 401, token com {len(self.token)} caracteres, servidor diz {r.text[:120]!r}, "
+                  f"autenticação {r.headers.get('www-authenticate', '')[:160]!r}", flush=True)
             raise CanalErro("token recusado")
         if r.status_code >= 400:
             raise CanalErro(f"servidor respondeu {r.status_code} ao iniciar")
