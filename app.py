@@ -208,7 +208,10 @@ async def ciclo(cliente: canais.ClienteMCP, funcao):
                 n = await funcao()
                 await sql("INSERT INTO sincronizacao (canal, ultimo_ok, erro) VALUES (%s, now(), NULL) "
                           "ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now(), erro=NULL, em=now()", (cliente.nome,))
-                log(f"sincronizou {cliente.nome}: {n} em {time.time() - t0:.0f}s")
+                etapas = await sql("SELECT etapa, count(*) AS n, count(*) FILTER (WHERE prazo > now()) AS no_prazo "
+                                   "FROM devolucoes WHERE canal=%s GROUP BY 1 ORDER BY 1", (cliente.nome,))
+                log(f"sincronizou {cliente.nome}: {n} em {time.time() - t0:.0f}s",
+                    ", ".join(f"{e['etapa']}={e['n']} ({e['no_prazo']} no prazo)" for e in etapas))
             except Exception as e:  # noqa: BLE001
                 msg = str(e) if isinstance(e, CanalErro) else f"erro interno ({type(e).__name__})"
                 log(f"falha {cliente.nome}: {type(e).__name__}: {str(e)[:300]}")
