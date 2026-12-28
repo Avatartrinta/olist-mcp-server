@@ -1,12 +1,15 @@
-"""Leitura das contas (Shopee, Mercado Livre e Olist) pelos servidores MCP da PLIAR.
+"""Leitura das contas (Shopee, Mercado Livre, Amazon e Olist) pelos servidores MCP da PLIAR.
 
-Só faz GET: nenhuma função daqui altera nada nos marketplaces nem no Olist.
+Só lê: nenhuma função daqui altera nada nos marketplaces nem no Olist. A única escrita é pedir à Amazon que gere um relatório.
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
 import datetime
+import gzip
+import io
 import json
 import os
 import re
@@ -115,6 +118,10 @@ olist = ClienteMCP("Olist", os.environ.get("OLIST_MCP_URL", "https://olist-mcp-s
                    os.environ.get("OLIST_MCP_TOKEN", ""))
 
 
+amazon = ClienteMCP("Amazon", os.environ.get("AMAZON_MCP_URL", "https://sp-api-mcp-server-production.up.railway.app/mcp"),
+                    os.environ.get("AMAZON_MCP_TOKEN", ""))
+
+
 async def shopee_get(caminho: str, params: dict) -> dict:
     d = await shopee.ferramenta("chamar_api", {"path": caminho, "metodo": "GET", "params": params})
     if d.get("error"):
@@ -155,7 +162,122 @@ async def olist_sem_pressa(caminho: str, params: dict | None = None) -> dict:
     return await olist_get(caminho, params, (20, 60))
 
 
+PAUSA_AMAZON = float(os.environ.get("PAUSA_AMAZON", "2.1"))  # a Amazon aceita um pedido financeiro a cada 2 segundos
+
+
+async def amazon_get(caminho: str, params: dict) -> dict:
+    d = await amazon.ferramenta("chamar_api_sp", {"method": "GET", "path": caminho, "query": params})
+    if not isinstance(d, dict) or d.get("errors") or d.get("erro") or d.get("error"):
+        raise CanalErro(f"a Amazon recusou {caminho.split('/')[1]}: {str(d)[:150]}")
+    return d.get("payload") or d
+
+
+async def reembolsos_amazon(desde: datetime.datetime) -> dict[tuple[str, str], dict]:
+    """Reembolsos lançados no extrato desde a data, somados por pedido e horário do lançamento."""
+    for tamanho in (100, 30, 10):
+        try:
+            return await _reembolsos_amazon(desde, tamanho)
+        except CanalErro as e:
+            if str(e) != "resposta ilegível" or tamanho == 10:  # resposta grande demais chega cortada
+                raise
+    return {}
+
+
+async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> dict[tuple[str, str], dict]:
+    achados: dict[tuple[str, str], dict] = {}
+    params = {"PostedAfter": desde.strftime("%Y-%m-%dT%H:%M:%SZ"), "MaxResultsPerPage": str(tamanho)}
+    for _ in range(2000):
+        d = await amazon_get("/finances/v0/financialEvents", params)
+        eventos = d.get("FinancialEvents") or {}
+        for lista in ("RefundEventList", "GuaranteeClaimEventList", "ChargebackEventList"):
+            for ev in eventos.get(lista) or []:
+                if ev.get("AmazonOrderId") and ev.get("PostedDate"):
+                    somar_reembolso(achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"]), {"valor": 0.0, "debito": 0.0, "itens": {}}), ev)
+        if not d.get("NextToken"):
+            return achados
+        params = {"NextToken": d["NextToken"], "MaxResultsPerPage": str(tamanho)}
+        await asyncio.sleep(PAUSA_AMAZON)
+    raise CanalErro("extrato longo demais")
+
+
+def somar_reembolso(r: dict, ev: dict) -> None:
+    """valor = o que voltou ao comprador; debito = o que saiu da Pliar, já com as tarifas que a Amazon devolveu."""
+    def soma(linhas, campo):
+        return sum(float((x.get(campo) or {}).get("CurrencyAmount") or 0) for x in linhas or [])
+    for i in ev.get("ShipmentItemAdjustmentList") or []:
+        voltou = -soma(i.get("ItemChargeAdjustmentList"), "ChargeAmount") - soma(i.get("PromotionAdjustmentList"), "PromotionAmount")
+        r["valor"] = round(r["valor"] + voltou, 2)
+        r["debito"] = round(r["debito"] + voltou - soma(i.get("ItemFeeAdjustmentList"), "FeeAmount"), 2)
+        sku = i.get("SellerSKU") or ""
+        r["itens"][sku] = r["itens"].get(sku, 0) + int(i.get("QuantityShipped") or 0)
+
+
+RELATORIO_CLASSIC = "GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA"
+RELATORIO_PROPRIO = "GET_FLAT_FILE_RETURNS_DATA_BY_RETURN_DATE"
+
+
+async def relatorio_amazon(tipo: str, depois_de: datetime.datetime | None, dias: int) -> tuple[datetime.datetime, list[dict]] | None:
+    """Relatório pronto mais novo que ainda não foi lido. Se nenhum foi pedido hoje, pede um, que fica para a próxima leitura."""
+    agora = datetime.datetime.now(UTC)
+    r = await amazon.ferramenta("listar_relatorios", {"tipos": [tipo]})
+    if not isinstance(r, dict) or not isinstance(r.get("reports"), list):
+        raise CanalErro("a Amazon não devolveu a lista de relatórios")
+    # só servem os que cobrem o último mês; alguém pode ter pedido um menor
+    pedidos = sorted((x for x in r["reports"] if ts(x["dataEndTime"]) - ts(x["dataStartTime"]) >= datetime.timedelta(days=28)),
+                     key=lambda x: x["createdTime"], reverse=True)
+    if not pedidos or ts(pedidos[0]["createdTime"]) < agora - datetime.timedelta(hours=20):
+        await amazon.ferramenta("criar_relatorio", {"tipo": tipo, "data_inicio": (agora - datetime.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                    "data_fim": agora.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    pronto = next((x for x in pedidos if x.get("processingStatus") == "DONE" and x.get("reportDocumentId")), None)
+    if not pronto or (depois_de and ts(pronto["createdTime"]) <= depois_de):
+        return None
+    d = await amazon_get(f"/reports/2021-06-30/documents/{pronto['reportDocumentId']}", {})
+    try:
+        a = await amazon.http.get(d["url"])
+    except (KeyError, httpx.HTTPError) as e:
+        raise CanalErro(f"relatório não baixou ({type(e).__name__})") from e
+    if a.status_code != 200:
+        raise CanalErro(f"relatório não baixou ({a.status_code})")
+    return ts(pronto["createdTime"]), linhas_amazon(gzip.decompress(a.content) if d.get("compressionAlgorithm") == "GZIP" else a.content)
+
+
+def linhas_amazon(bruto: bytes) -> list[dict]:
+    try:
+        texto = bruto.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = bruto.decode("cp1252", "replace")
+    return [{k: (v or "").strip() for k, v in linha.items() if k} for linha in csv.DictReader(io.StringIO(texto, newline=""), delimiter="\t", quoting=csv.QUOTE_NONE)]
+
+
+MESES = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+
+
+def dia_amazon(v: str) -> datetime.datetime | None:
+    """Data do relatório de envio próprio, como 14-Dec-2026."""
+    m = re.fullmatch(r"(\d{1,2})-([A-Za-z]{3})-(\d{4})", v or "")
+    return datetime.datetime(int(m[3]), MESES[m[2].title()], int(m[1]), 15, tzinfo=UTC) if m and m[2].title() in MESES else None
+
+
 # ---------- normalização ----------
+
+MOTIVO_AMAZON = {
+    "UNWANTED_ITEM": ("arrependimento", "Arrependimento"), "NO_REASON_GIVEN": ("arrependimento", "Arrependimento"),
+    "ORDERED_WRONG_ITEM": ("arrependimento", "Comprou errado"), "MISORDERED": ("arrependimento", "Comprou errado"),
+    "FOUND_BETTER_PRICE": ("arrependimento", "Achou preço melhor"), "UNAUTHORIZED_PURCHASE": ("outro", "Compra não autorizada"),
+    "SWITCHEROO": ("errado", "Recebeu item errado"), "NOT_AS_DESCRIBED": ("errado", "Diferente do anúncio"),
+    "DEFECTIVE": ("defeito", "Produto com defeito"), "QUALITY_UNACCEPTABLE": ("defeito", "Qualidade abaixo do esperado"),
+    "NOT_COMPATIBLE": ("arrependimento", "Não serviu"), "MISSING_PARTS": ("faltando", "Item ou peça faltando"),
+    "DAMAGED_BY_FC": ("avariado", "Chegou avariado"), "DAMAGED_BY_CARRIER": ("avariado", "Chegou avariado"),
+    "MISSED_ESTIMATED_DELIVERY": ("nao_recebido", "Chegou atrasado"), "NEVER_ARRIVED": ("nao_recebido", "Não recebeu o pedido"),
+}
+
+
+def motivo_amazon(codigo: str) -> tuple[str, str]:
+    codigo = codigo.upper().removeprefix("CR-").removeprefix("AMZ-PG-")
+    if codigo.startswith("UNDELIVERABLE"):
+        return "nao_recebido", "Não foi entregue"
+    return MOTIVO_AMAZON.get(codigo, ("outro", codigo.replace("_", " ").capitalize() or "Motivo não veio do canal"))
+
 
 MOTIVO_SHOPEE = {
     "CHANGE_MIND": ("arrependimento", "Arrependimento"),
@@ -306,6 +428,13 @@ def percurso_ml(historia: dict, prazo: dict) -> dict:
     # a previsão vem como a meia-noite do dia: vale até o fim dele
     return {"postada_em": ts(datas.get("date_shipped")), "previsao": dia + datetime.timedelta(hours=23, minutes=59) if dia else None,
             "entregue_em": ts(datas.get("date_delivered")), "movimento_em": None, "movimento": ""}
+
+
+def valor(v: str | None) -> float:
+    try:
+        return float((v or "").replace(",", ""))
+    except ValueError:
+        return 0.0
 
 
 async def talvez(coro):

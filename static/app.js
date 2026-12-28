@@ -42,7 +42,7 @@ const fHora = new Intl.DateTimeFormat('pt-BR', { timeZone: TZ, day: '2-digit', m
 const data = v => v ? fData.format(new Date(v)) : '';
 const hora = v => v ? fHora.format(new Date(v)).replace(',', ' às') : '';
 const reais = v => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-const ETAPA = { caminho: 'A caminho', chegou: 'Entregue na Pliar', responder: 'Responder no canal', analise: 'Em análise pelo canal', armazem: 'Vai para o armazém do canal', sem_retorno: 'Produto não volta' };
+const ETAPA = { caminho: 'A caminho', chegou: 'Entregue na Pliar', responder: 'Responder no canal', analise: 'Em análise pelo canal', armazem: 'Vai para o armazém do canal', sem_retorno: 'Produto não volta', reembolsada: 'Reembolsada, pacote não confirmado' };
 const ESTADO = { perfeito: 'Perfeito', errado: 'Produto errado', incompleto: 'Incompleto', avariado: 'Avariado', trocado: 'Usado ou trocado', vazio: 'Pacote vazio' };
 
 function prazoEtq(d) {
@@ -101,6 +101,7 @@ const PAGOU = { pliar: 'pago pela Pliar', canal: 'pago pelo canal', confirmar: '
 const DECISAO = { comprador: 'A favor do comprador', canal: 'O canal cobriu', pliar: 'A favor da Pliar', sem: 'Encerrada sem reembolso' };
 const CONTESTOU = { aberta: 'Contestada, esperando', ganha: 'Contestação deu certo', perdida: 'Contestação não deu certo', nao: 'Não contestada' };
 function etqCaso(d) {
+  if (d.tipo === 'reembolso') return h('span', { class: 'etq' }, 'Pacote não confirmado');
   if (d.compensar_ate && new Date(d.compensar_ate) > new Date() && !d.contestacao) return h('span', { class: 'etq urgente' }, 'Pedir compensação até ' + hora(d.compensar_ate));
   return d.caso === 'encerrado' ? h('span', { class: 'etq' + ({ pliar: ' boa', canal: ' boa', comprador: ' atencao' }[d.decisao] || '') }, DECISAO[d.decisao]) : prazoEtq(d);
 }
@@ -108,7 +109,7 @@ const linhaReembolso = d => Number(d.reembolso) > 0 && h('span', { class: 'forte
 function cartao(d, caso) {
   const it = d.itens[0], foto = it?.imagem;
   return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
-    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), caso === true ? etqCaso(d) : d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
+    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), caso === true || (d.tipo === 'reembolso' && !d.estado) ? etqCaso(d) : d.estado ? h('span', { class: 'etq' + (d.estado === 'perfeito' ? ' boa' : ' atencao') }, ESTADO[d.estado]) : prazoEtq(d)),
     h('span', { class: 'com-foto' }, foto && h('img', { src: foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }),
       h('span', { class: 'texto' }, h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado', d.itens.length > 1 ? ` e mais ${d.itens.length - 1}` : ''),
         h('span', {}, d.motivo, d.afeta_reputacao ? h('span', { class: 'etq urgente', style: 'margin-left:.4rem' }, 'Afeta a reputação') : null))),
@@ -163,7 +164,7 @@ async function telaPainel() {
       h('button', { 'aria-pressed': String(estado.dias === d), onclick: () => { estado.dias = d; telaPainel(); } }, `${d} dias`)))),
     h('div', { class: 'numeros' }, numero(String(n.total), 'Devoluções abertas', 'Pelos compradores, em todos os canais'), numero(reais(n.valor), 'Valor devolvido', 'Soma das devoluções do período'),
       numero(`${n.conferidas} de ${n.total}`, 'Conferidas no app', n.com_problema ? `${n.com_problema} com problema no produto` : 'Nenhuma com problema até agora'), numero(reais(n.recuperado), 'Recuperado', 'Contestações e reembolsos registrados')),
-    h('section', {}, h('h2', {}, 'Por marketplace'), h('p', { class: 'suave' }, 'Toque em um canal para ver as devoluções dele.'),
+    h('section', {}, h('h2', {}, 'Por marketplace'), h('p', { class: 'suave' }, 'Toque em um canal para ver as devoluções dele. Na Amazon, a conta inclui reembolsos em que o pacote ainda não foi confirmado.'),
       h('ul', { class: 'canais' }, r.por_canal.map(c => h('li', {}, h('button', { class: 'cartao canal-cartao', onclick: () => irLista('todas', c.canal) },
         h('span', { class: 'linha' }, h('span', { class: 'canal' }, c.canal), icone('seta')), h('strong', {}, nDevolucoes(c.total)), h('span', { class: 'suave' }, reais(c.valor)),
         h('span', { class: 'mini' }, [['responder', 'para responder'], ['conferir', 'para conferir'], ['caminho', 'a caminho']].filter(([x]) => c[x]).map(([x, t]) => h('span', { class: 'etq' + (x === 'responder' ? ' urgente' : '') }, `${c[x]} ${t}`)))))))),
@@ -206,8 +207,8 @@ async function telaChegadas(canal) {
     h('div', { class: 'numeros resumo' }, GRUPOS.slice(0, 4).map(([g, t]) => h('button', { class: 'cartao numero-grande' + (g === 'atrasadas' && r.grupos[g].length ? ' alerta' : ''), onclick: () => document.getElementById('g-' + g).scrollIntoView({ behavior: 'smooth' }) }, h('strong', {}, String(r.grupos[g].length)), h('span', { class: 'forte' }, t)))),
     h('div', { class: 'abas canais-abas', role: 'group', 'aria-label': 'Marketplace' }, [{ canal: '', n: total }, ...r.por_canal].map(c =>
       h('button', { 'aria-pressed': String(canal === c.canal), onclick: () => { location.hash = 'chegadas' + (c.canal ? '/' + encodeURIComponent(c.canal) : ''); } }, c.canal || 'Todos os canais', h('span', {}, String(c.n))))),
-    h('p', { class: 'nota' }, 'Amazon: ela não libera para o app a lista de devoluções do FBA Onsite nem do envio próprio. Esses pacotes só aparecem depois de bipados aqui, então acompanhe a chegada deles no portal da Amazon.'),
-    r.armazem > 0 && h('p', { class: 'suave' }, `Mais ${nDevolucoes(r.armazem)} do Mercado Livre nos últimos 30 dias vão para o armazém do canal e não passam pela Pliar.`),
+    h('p', { class: 'nota' }, 'Amazon: do envio próprio, as devoluções pedidas aparecem aqui. Do FBA Onsite, a Amazon só informa os reembolsos, que ficam em Reembolsos e não provam que há pacote voltando. O pacote do Onsite entra nesta conta quando for bipado.'),
+    r.armazem > 0 && h('p', { class: 'suave' }, `Mais ${nDevolucoes(r.armazem)} dos últimos 30 dias (Mercado Livre e Amazon) vão para o armazém do canal e não passam pela Pliar.`),
     GRUPOS.map(([g, t, ajuda, vazio]) => {
       const itens = r.grupos[g], corpo = itens.length ? h('ul', { class: 'lista' }, itens.map(chegada)) : h('p', { class: 'vazio' }, vazio);
       if (g === 'antigas') return itens.length > 0 && h('details', { id: 'g-' + g }, h('summary', {}, `${t} (${itens.length})`), h('p', { class: 'suave' }, ajuda), corpo);
@@ -218,7 +219,7 @@ async function telaChegadas(canal) {
 // ---------- lista ----------
 const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
 const VAZIO = { compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const EXPLICA = { compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon em até 7 dias depois da chegada e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 async function telaLista(filtro, canal) {
   const vez = ++estado.vez;
   if (!VAZIO[filtro]) filtro = 'conferir';
@@ -539,7 +540,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
           h('table', {}, h('tbody', {},
             h('tr', {}, h('td', {}, 'Pedido'), h('td', {}, d.pedido || 'Não identificado')),
             d.rastreio && h('tr', {}, h('td', {}, 'Rastreio'), h('td', { class: 'quebra', style: 'white-space:normal' }, d.rastreio)),
-            h('tr', {}, h('td', {}, 'Situação'), h('td', {}, ETAPA[d.etapa] || d.etapa)),
+            h('tr', {}, h('td', {}, 'Situação'), h('td', { style: 'white-space:normal' }, ETAPA[d.etapa] || d.etapa)),
             h('tr', {}, h('td', {}, 'Valor'), h('td', {}, reais(d.valor))),
             linhaTab('Reclamação', { aberto: 'Aberta', encerrado: 'Encerrada' }[d.caso]), linhaTab('Decisão do canal', DECISAO[d.decisao]),
             Number(d.reembolso) > 0 && linhaTab('Reembolso ao comprador', `${reais(d.reembolso)}, ${PAGOU[d.pago_por]}`), Number(d.compensado) > 0 && linhaTab('Compensação do canal', reais(d.compensado)),
@@ -727,7 +728,7 @@ async function telaRelatorio() {
     h('div', { class: 'filtros seis' }, h('div', {}, h('label', { for: 'q' }, 'Buscar'), q),
       escolha('periodo', 'Período', [['7', '7 dias'], ['30', '30 dias'], ['60', '60 dias'], ['90', '90 dias'], ['mes', 'Este mês'], ['passado', 'Mês passado'], ['tudo', 'Todo o período']]),
       canal, escolha('situacao', 'Situação', [['todas', 'Todas'], ...ABAS.filter(([k]) => k !== 'todas')]), motivo,
-      escolha('tipo', 'Tipo', [['', 'Devoluções e reclamações'], ['devolucao', 'Só devoluções'], ['reclamacao', 'Só reclamações sem devolução']]),
+      escolha('tipo', 'Tipo', [['', 'Devoluções e reclamações'], ['devolucao', 'Só devoluções'], ['reclamacao', 'Só reclamações sem devolução'], ['reembolso', 'Só reembolsos sem pacote confirmado']]),
       escolha('ordem', 'Ordem', [['recentes', 'Mais recentes'], ['antigas', 'Mais antigas'], ['valor', 'Maior valor']])),
     h('div', { class: 'cabeca' }, total, h('label', { class: 'ciente', for: 'r-completa' }, todas, 'Mostrar todas as colunas')), tabela, mais);
   await carregar(true);

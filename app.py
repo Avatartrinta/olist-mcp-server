@@ -59,13 +59,14 @@ CAUSAS = {
     "separacao": "Erro de separação", "embalagem": "Embalagem", "fabricacao": "Fabricação",
     "anuncio": "Anúncio confuso", "transporte": "Transporte", "comprador": "Comprador", "nao_sei": "Ainda não sei",
 }
-ONSITE, AMAZON_PROPRIO = "Amazon FBA Onsite", "Amazon envio próprio"
+ONSITE, AMAZON_PROPRIO, AMAZON_CLASSIC = "Amazon FBA Onsite", "Amazon envio próprio", "Amazon FBA Classic"
 CANAIS_AVULSOS = [ONSITE, AMAZON_PROPRIO, "Shopee", "Mercado Livre", "TikTok Shop", "Shein", "Magalu", "Outro"]
 ETAPAS = {"caminho": "A caminho", "chegou": "Entregue na Pliar", "responder": "Responder no canal", "analise": "Em análise pelo canal",
-          "armazem": "Vai para o armazém do canal", "sem_retorno": "Produto não volta"}
+          "armazem": "Vai para o armazém do canal", "sem_retorno": "Produto não volta",
+          "reembolsada": "Reembolsada, pacote não confirmado"}
 CONTESTACOES = {"nao": "Não contestamos", "aberta": "Contestamos, aguardando resposta", "ganha": "Contestamos e deu certo", "perdida": "Contestamos e não deu certo"}
 BRT = datetime.timezone(datetime.timedelta(hours=-3))
-TIPOS = {"devolucao": "Devolução", "reclamacao": "Reclamação sem devolução"}
+TIPOS = {"devolucao": "Devolução", "reclamacao": "Reclamação sem devolução", "reembolso": "Reembolso, pacote não confirmado"}
 CASOS = {"aberto": "Aberta", "encerrado": "Encerrada"}
 DECISOES = {"comprador": "A favor do comprador", "canal": "O canal cobriu o reembolso", "pliar": "A favor da Pliar", "sem": "Encerrada sem reembolso"}
 PAGOU = {"pliar": "Pliar", "canal": "O canal", "confirmar": "A confirmar no extrato"}
@@ -121,6 +122,9 @@ CREATE TABLE IF NOT EXISTS notas_devolucao (
 CREATE TABLE IF NOT EXISTS emissoes (
   devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   estado text NOT NULL, nota_id bigint, detalhe text NOT NULL DEFAULT '', em timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS reembolsos_amazon (
+  pedido text NOT NULL, em timestamptz NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
+  itens jsonb NOT NULL, tentado_em timestamptz, PRIMARY KEY (pedido, em));
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -319,7 +323,132 @@ async def sincronizar_olist() -> int:
     return n
 
 
-async def ciclo(cliente: canais.ClienteMCP, funcao):
+async def lido_ate(nome: str) -> datetime.datetime | None:
+    return (await sql("SELECT ultimo_ok FROM sincronizacao WHERE canal=%s", (nome,), um=True) or {}).get("ultimo_ok")
+
+
+async def marcar_lido(nome: str, ate: datetime.datetime) -> None:
+    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES (%s, %s) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=EXCLUDED.ultimo_ok, em=now()", (nome, ate))
+
+
+async def sincronizar_amazon() -> int:
+    """A Amazon não tem uma lista única. Junta os relatórios de devolução (Classic e envio próprio) com os reembolsos do extrato,
+    que são a única fonte automática do Onsite. Reembolso não prova que há pacote voltando."""
+    n, falha = 0, None
+    for nome, tipo, ler, dias in (("Amazon: devoluções do Classic", canais.RELATORIO_CLASSIC, classic_amazon, 90),
+                                  ("Amazon: devoluções do envio próprio", canais.RELATORIO_PROPRIO, proprio_amazon, DIAS_HISTORICO)):
+        try:
+            r = await canais.relatorio_amazon(tipo, await lido_ate(nome), dias)
+            if r:
+                n += await ler(r[1])
+                await marcar_lido(nome, r[0])
+        except CanalErro as e:  # um relatório que falha não impede a leitura dos reembolsos
+            log(nome, e)
+            falha = e
+    agora = datetime.datetime.now(UTC)
+    antes = await lido_ate("Amazon: reembolsos")
+    # relê uma semana: a Amazon pode demorar dias para lançar
+    desde = max(agora - datetime.timedelta(days=DIAS_HISTORICO), antes - datetime.timedelta(days=7)) if antes else agora - datetime.timedelta(days=DIAS_HISTORICO)
+    for (pedido, em), x in (await canais.reembolsos_amazon(desde)).items():
+        if x["valor"] > 0:
+            await sql("INSERT INTO reembolsos_amazon (pedido, em, valor, debito, itens) VALUES (%s,%s,%s,%s,%s) "
+                      "ON CONFLICT (pedido, em) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens",
+                      (pedido, em, x["valor"], x["debito"], Jsonb(x["itens"])))
+            n += 1
+    await marcar_lido("Amazon: reembolsos", agora)
+    await criar_reembolsadas()
+    await aplicar_reembolsos()
+    if falha:
+        raise falha
+    return n
+
+
+async def classic_amazon(linhas: list[dict]) -> int:
+    """FBA Classic: o produto volta para o armazém da Amazon, mas o motivo e o comentário do comprador interessam."""
+    corte = datetime.datetime.now(UTC) - datetime.timedelta(days=DIAS_HISTORICO)
+    pedidos: dict[str, list[dict]] = {}
+    for x in linhas:
+        if x.get("order-id") and canais.ts(x["return-date"]) >= corte:
+            pedidos.setdefault(x["order-id"], []).append(x)
+    for pedido, xs in pedidos.items():
+        em, (grupo, motivo) = min(canais.ts(x["return-date"]) for x in xs), canais.motivo_amazon(xs[0]["reason"])
+        ident = await gravar({
+            "canal": AMAZON_CLASSIC, "chave": f"pedido-{pedido}", "pedido": pedido,
+            "codigos": [pedido, *{x["license-plate-number"].upper() for x in xs if x.get("license-plate-number")}],
+            "rastreio": "", "grupo_motivo": grupo, "motivo": motivo,
+            "texto_comprador": " / ".join(dict.fromkeys(x["customer-comments"] for x in xs if x.get("customer-comments"))),
+            "situacao_canal": xs[0].get("detailed-disposition") or "", "etapa": "armazem", "valor": 0, "prazo": None, "afeta_reputacao": None,
+            "criada_em": em, "canal_em": max(canais.ts(x["return-date"]) for x in xs), "fotos_comprador": [],
+            "itens": [{"nome": x["product-name"], "sku": x["sku"], "quantidade": int(x["quantity"] or 1), "imagem": None} for x in xs]})
+        await sql("UPDATE devolucoes SET tipo='devolucao', caso='encerrado' WHERE id=%s", (ident,))
+    return len(pedidos)
+
+
+async def proprio_amazon(linhas: list[dict]) -> int:
+    """Envio próprio: pedidos de devolução com motivo, rastreio e entrega."""
+    n = 0
+    for x in linhas:
+        pedido, criada = x.get("Order ID") or "", canais.dia_amazon(x.get("Return request date") or "")
+        if not pedido or not criada:
+            continue
+        grupo, motivo = canais.motivo_amazon(x.get("Return Reason") or "")
+        entregue, situacao = canais.dia_amazon(x.get("Return delivery date") or ""), x.get("Return request status") or ""
+        etapa = "chegou" if entregue else "caminho" if situacao == "Approved" else "sem_retorno" if situacao in ("Denied", "Closed", "Cancelled") else "analise"
+        rastreio = x.get("Tracking ID") or ""
+        # o pacote pode ter sido bipado antes, com o canal que o Olist deu
+        antes = await sql("SELECT d.canal, d.chave, d.valor, d.etapa FROM devolucoes d WHERE d.pedido=%s AND d.canal LIKE 'Amazon%%' ORDER BY d.id LIMIT 1", (pedido,), um=True)
+        if antes and antes["etapa"] == "chegou":
+            etapa = "chegou"
+        ident = await gravar({
+            "canal": antes["canal"] if antes else AMAZON_PROPRIO, "chave": antes["chave"] if antes else f"pedido-{pedido}", "pedido": pedido,
+            "codigos": [c.upper() for c in (pedido, x.get("Amazon RMA ID"), x.get("Merchant RMA ID"), rastreio) if c],
+            "rastreio": rastreio, "grupo_motivo": grupo, "motivo": motivo, "texto_comprador": "", "situacao_canal": situacao, "etapa": etapa,
+            "valor": antes["valor"] if antes and antes["valor"] else canais.valor(x.get("Order Amount")), "prazo": entregue + datetime.timedelta(days=7) if entregue else None,
+            "afeta_reputacao": None, "criada_em": criada, "canal_em": entregue or criada, "fotos_comprador": [],
+            # as peças vindas do Olist, usadas na conferência, valem mais que o nome do anúncio
+            "itens": [] if antes else [{"nome": x.get("Item Name") or "", "sku": x.get("Merchant SKU") or "", "quantidade": int(x.get("Return quantity") or 1), "imagem": None}]})
+        await sql("UPDATE devolucoes SET tipo='devolucao', caso=CASE WHEN caso='' THEN 'aberto' ELSE caso END, entregue_em=coalesce(%s, entregue_em), compensado=%s WHERE id=%s",
+                  (entregue, canais.valor(x.get("SafeT claim reimbursement amount")), ident))
+        n += 1
+    return n
+
+
+async def criar_reembolsadas() -> None:
+    """Reembolso de pedido que ainda não está na base: acha a venda no Olist, que diz se é Onsite, Classic ou envio próprio."""
+    if not canais.olist.configurado:
+        return
+    for x in await sql("SELECT pedido, min(em) AS em, sum(valor) AS valor FROM reembolsos_amazon a WHERE NOT EXISTS "
+                       "(SELECT 1 FROM devolucoes d WHERE d.pedido=a.pedido AND d.canal LIKE 'Amazon%%') GROUP BY pedido "
+                       "HAVING coalesce(max(tentado_em), '-infinity') < now() - interval '1 day' ORDER BY 2 DESC"):
+        await asyncio.sleep(1.5)  # devagar, para não tomar a vez de quem está bipando
+        try:
+            nota = await canais.nota_de_venda(x["pedido"])
+        except CanalErro as e:
+            log("amazon, venda no olist", e)
+            if str(e) == "erro 429":
+                await asyncio.sleep(30)
+            continue
+        if not nota:
+            await sql("UPDATE reembolsos_amazon SET tentado_em=now() WHERE pedido=%s", (x["pedido"],))
+        canal = (nota or {}).get("canal") or "Amazon"
+        await sql("INSERT INTO devolucoes (canal, chave, pedido, codigos, motivo, etapa, valor, prazo, criada_em, canal_em, itens, nota, completa) "
+                  "VALUES (%s,%s,%s,%s,'Motivo não veio do canal',%s,%s,%s,%s,%s,%s,%s,true) ON CONFLICT (canal, chave) DO NOTHING",
+                  (canal, f"pedido-{x['pedido']}", x["pedido"], [x["pedido"]], "armazem" if canal == AMAZON_CLASSIC else "reembolsada", x["valor"],
+                   x["em"] + datetime.timedelta(days=7) if canal == AMAZON_PROPRIO else None, x["em"], x["em"],
+                   Jsonb([{"nome": p["nome"], "sku": p["codigo"], "quantidade": p["quantidade"], "imagem": None} for p in (nota or {}).get("pecas") or []]),
+                   Jsonb(nota) if nota else None))
+
+
+async def aplicar_reembolsos() -> None:
+    """Põe o reembolso na devolução do pedido. Se houver mais de uma linha do mesmo pedido, só na primeira, para não somar duas vezes."""
+    await sql("UPDATE devolucoes d SET reembolso=s.valor, reembolso_em=s.em, decidida_em=s.em, caso='encerrado', decisao='comprador', pago_por='pliar', "
+              "valor=CASE WHEN d.valor=0 THEN s.valor ELSE d.valor END FROM (SELECT a.pedido, sum(a.valor) AS valor, max(a.em) AS em, "
+              "(SELECT min(i.id) FROM devolucoes i WHERE i.pedido=a.pedido AND i.canal LIKE 'Amazon%%') AS id FROM reembolsos_amazon a GROUP BY a.pedido) s WHERE d.id=s.id")
+    await sql("UPDATE devolucoes d SET tipo=CASE WHEN d.etapa <> 'reembolsada' OR EXISTS (SELECT 1 FROM conferencias c WHERE c.devolucao_id=d.id) "
+              "THEN 'devolucao' ELSE 'reembolso' END WHERE d.canal LIKE 'Amazon%%'")
+
+
+async def ciclo(cliente: canais.ClienteMCP, funcao, intervalo: int = INTERVALO):
     """Repete a leitura de um canal; erro fica visível na tela e no log."""
     while True:
         if cliente.configurado:
@@ -329,7 +458,7 @@ async def ciclo(cliente: canais.ClienteMCP, funcao):
                 await sql("INSERT INTO sincronizacao (canal, ultimo_ok, erro) VALUES (%s, now(), NULL) "
                           "ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now(), erro=NULL, em=now()", (cliente.nome,))
                 etapas = await sql("SELECT etapa, count(*) AS n, count(*) FILTER (WHERE prazo > now()) AS no_prazo, count(*) FILTER (WHERE NOT completa) AS parciais "
-                                   "FROM devolucoes WHERE canal=%s GROUP BY 1 ORDER BY 1", (cliente.nome,))
+                                   "FROM devolucoes WHERE canal LIKE %s GROUP BY 1 ORDER BY 1", (cliente.nome + "%",))
                 log(f"sincronizou {cliente.nome}: {n} em {time.time() - t0:.0f}s",
                     ", ".join(f"{e['etapa']}={e['n']} ({e['no_prazo']} no prazo, {e['parciais']} parciais)" for e in etapas))
             except Exception as e:  # noqa: BLE001
@@ -338,7 +467,7 @@ async def ciclo(cliente: canais.ClienteMCP, funcao):
                 with contextlib.suppress(Exception):
                     await sql("INSERT INTO sincronizacao (canal, erro) VALUES (%s, %s) "
                               "ON CONFLICT (canal) DO UPDATE SET erro=EXCLUDED.erro, em=now()", (cliente.nome, msg))
-        await asyncio.sleep(INTERVALO)
+        await asyncio.sleep(intervalo)
 
 
 # ---------- acesso ----------
@@ -542,7 +671,7 @@ async def ligacoes() -> list[dict]:
     sinc = await sql("SELECT canal, ultimo_ok, erro FROM sincronizacao")
     por = {s["canal"]: s for s in sinc}
     return [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
-                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.olist)]
+                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.olist)]
 
 
 async def api_painel(req: Request):
@@ -778,9 +907,10 @@ def sugestao(d: dict, c: dict | None) -> dict | None:
     if d["canal"] == ONSITE:
         if c["registrada_em"]:
             return {"tipo": "aceitar", "texto": "Registrada no C Return."}
+        limite = f"A Amazon dá 7 dias a partir da chegada: até {(c['recebida_em'] + datetime.timedelta(days=7)).astimezone(BRT):%d/%m}. "
         if e == "perfeito":
-            return {"tipo": "registrar", "texto": "Registre agora no C Return, da Amazon, e devolva o produto ao estoque Onsite."}
-        return {"tipo": "registrar", "texto": f"Registre agora no C Return com o estado real ({ESTADOS[e].lower()}). "
+            return {"tipo": "registrar", "texto": "Registre agora no C Return, da Amazon, e devolva o produto ao estoque Onsite. " + limite.strip()}
+        return {"tipo": "registrar", "texto": f"Registre agora no C Return com o estado real ({ESTADOS[e].lower()}). " + limite +
                                              "As fotos ficam guardadas aqui para pedir o reembolso ao Suporte ao Vendedor da Amazon."}
     if d["canal"] == AMAZON_PROPRIO and e in ("incompleto", "avariado", "trocado", "vazio"):
         return {"tipo": "contestar", "texto": "Se a Amazon já debitou o pedido, abra um SAFE-T com as fotos. São 7 dias corridos a partir da entrega ou do aviso de reembolso, o que vier primeiro."}
@@ -1334,7 +1464,7 @@ async def api_excel(req: Request):
 
 async def saude(req: Request):
     await sql("SELECT 1")
-    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.olist)}})
+    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.amazon, canais.olist)}})
 
 
 async def pagina(req: Request):
@@ -1375,6 +1505,7 @@ async def vida(app):
     leitura, chave = asyncio.create_task(conferir_leitura()), asyncio.create_task(conferir_chave())
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
+               asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
