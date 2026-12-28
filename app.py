@@ -397,13 +397,20 @@ FILTROS = {
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
     "registrar": f"d.canal='{ONSITE}' AND c.devolucao_id IS NOT NULL AND c.registrada_em IS NULL",
+    "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
+    "contestando": "r.contestacao = 'aberta'",
+    "resultado": "c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL",
     "conferidas": "c.devolucao_id IS NOT NULL",
+    "todas": "true",
 }
 JUNCAO = "FROM devolucoes d LEFT JOIN conferencias c ON c.devolucao_id=d.id LEFT JOIN usuarios u ON u.id=c.usuario_id"
 # nota de devolução da venda; a cancelada não conta e, se houver mais de uma, vale a última
 NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em, n.valor FROM notas_devolucao n WHERE n.situacao <> '3' AND "
                   "((n.pedido <> '' AND (n.pedido = d.pedido OR n.pedido = ANY(d.codigos))) OR (n.venda_chave <> '' AND n.venda_chave = d.nota->>'chave')) "
                   "ORDER BY n.id DESC LIMIT 1) nd ON true")
+JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO}"
+ORDEM = {"conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": "c.recebida_em",
+         "contestando": "r.alterado_em", "vencidas": "d.prazo DESC NULLS LAST", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
            "d.afeta_reputacao, d.criada_em, d.itens, d.manual, c.estado, c.recebida_em, u.nome AS conferida_por")
 
@@ -418,17 +425,60 @@ def saida(d, codigo: int = 200) -> Response:
 
 async def api_lista(req: Request):
     u = await usuario(req)
-    contagem = await sql("SELECT " + ", ".join(f"count(*) FILTER (WHERE {w}) AS {k}" for k, w in FILTROS.items()) + " " + JUNCAO, um=True)
-    filtro = req.query_params.get("filtro", "conferir")
+    p = req.query_params
+    filtro = p.get("filtro", "conferir")
     if filtro not in FILTROS:
         raise Recusa("Filtro inválido.")
-    ordem = "c.recebida_em DESC" if filtro == "conferidas" else "d.prazo DESC NULLS LAST" if filtro == "vencidas" else "d.prazo ASC NULLS LAST, d.criada_em"
+    busca, args = condicao_busca(p.get("q", ""))
+    por_canal = await sql(f"SELECT d.canal, count(*) AS n {JUNCAO_TUDO} WHERE {FILTROS[filtro]}{busca} GROUP BY 1 ORDER BY 2 DESC, 1", args)
+    if p.get("canal"):
+        busca += " AND d.canal = %s"
+        args.append(p["canal"])
+    return saida({"usuario": {"nome": u["nome"], "admin": u["admin"]}, "contagem": await contar(busca, args), "por_canal": por_canal, "canais": await ligacoes(),
+                  "devolucoes": await sql(f"SELECT {COLUNAS} {JUNCAO_TUDO} WHERE {FILTROS[filtro]}{busca} "
+                                          f"ORDER BY {ORDEM.get(filtro, 'd.prazo ASC NULLS LAST, d.criada_em')} LIMIT 300", args)})
+
+
+def condicao_busca(texto: str) -> tuple[str, list]:
+    """Busca por palavras em pedido, código, produto e observação, sem depender de acento."""
+    sem, args = "", []
+    for palavra in texto.split()[:6]:
+        sem += (" AND translate(lower(concat_ws(' ', d.pedido, array_to_string(d.codigos, ' '), d.itens::text, d.nota->>'pecas', c.observacao)), "
+                f"'{ACENTOS[0]}', '{ACENTOS[1]}') LIKE %s")
+        palavra = palavra[:60].lower().translate(str.maketrans(*ACENTOS))
+        args.append("%" + re.sub(r"([\\%_])", r"\\\1", palavra) + "%")
+    return sem, args
+
+
+async def contar(extra: str = "", args=()) -> dict:
+    return await sql("SELECT " + ", ".join(f"count(*) FILTER (WHERE {w}) AS {k}" for k, w in FILTROS.items()) + f" {JUNCAO_TUDO} WHERE true{extra}", args, um=True)
+
+
+async def ligacoes() -> list[dict]:
     sinc = await sql("SELECT canal, ultimo_ok, erro FROM sincronizacao")
     por = {s["canal"]: s for s in sinc}
-    canais_ = [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
+    return [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
                 "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.olist)]
-    return saida({"usuario": {"nome": u["nome"], "admin": u["admin"]}, "contagem": contagem, "canais": canais_,
-                  "devolucoes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE {FILTROS[filtro]} ORDER BY {ordem} LIMIT 300")})
+
+
+async def api_painel(req: Request):
+    """Tela de entrada: o que fazer agora, números do período e situação de cada marketplace."""
+    u = await usuario(req)
+    dias = {"7": 7, "30": 30, "60": 60}.get(req.query_params.get("dias"), 30)
+    periodo = "d.criada_em > now() - %s * interval '1 day' AND d.situacao_canal NOT IN ('CANCELLED', 'cancelled')"
+    f = FILTROS
+    return saida({
+        "usuario": {"nome": u["nome"], "admin": u["admin"]}, "dias": dias, "contagem": await contar(), "canais": await ligacoes(),
+        "numeros": await sql("SELECT count(*) AS total, coalesce(sum(d.valor), 0) AS valor, count(c.devolucao_id) AS conferidas, "
+                             "count(*) FILTER (WHERE c.estado <> 'perfeito') AS com_problema, coalesce(sum(r.recuperado), 0) AS recuperado "
+                             f"{JUNCAO_TUDO} WHERE {periodo}", (dias,), um=True),
+        "por_canal": await sql(f"SELECT d.canal, count(*) FILTER (WHERE {periodo}) AS total, coalesce(sum(d.valor) FILTER (WHERE {periodo}), 0) AS valor, "
+                               f"count(*) FILTER (WHERE {f['responder']}) AS responder, count(*) FILTER (WHERE {f['conferir']}) AS conferir, "
+                               f"count(*) FILTER (WHERE {f['caminho']}) AS caminho {JUNCAO_TUDO} GROUP BY 1 ORDER BY 2 DESC, 1", (dias, dias)),
+        "motivos": await sql(f"SELECT d.motivo AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
+        "produtos": await sql(f"SELECT coalesce(d.itens->0->>'nome', 'Sem produto') AS nome, count(*) AS total {JUNCAO} WHERE {periodo} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 6", (dias,)),
+        "urgentes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE c.devolucao_id IS NULL AND d.prazo > now() AND d.etapa IN ('responder', 'chegou') ORDER BY d.prazo LIMIT 4"),
+    })
 
 
 def codigos_lidos(texto: str) -> list[str]:
@@ -726,12 +776,10 @@ async def api_fotos(req: Request):
     if p.get("dias", "").isdigit():
         onde.append("coalesce(c.recebida_em, d.criada_em) > now() - %s * interval '1 day'")
         args.append(min(3650, int(p["dias"])))
-    for palavra in p.get("q", "").split()[:6]:
-        onde.append(f"translate(lower(concat_ws(' ', d.pedido, array_to_string(d.codigos, ' '), d.itens::text, d.nota->>'pecas', c.observacao)), '{ACENTOS[0]}', '{ACENTOS[1]}') LIKE %s")
-        palavra = palavra[:60].lower().translate(str.maketrans(*ACENTOS))
-        args.append("%" + re.sub(r"([\\%_])", r"\\\1", palavra) + "%")
+    busca, mais = condicao_busca(p.get("q", ""))
+    args += mais
     pagina = min(1000, int(p["pagina"])) if p.get("pagina", "").isdigit() else 0
-    filtro = f"{JUNCAO} WHERE {' AND '.join(onde)}"
+    filtro = f"{JUNCAO} WHERE {' AND '.join(onde)}{busca}"
     linhas = await sql(
         f"SELECT {COLUNAS}, c.observacao, (SELECT json_agg(json_build_object('id', m.id, 'mime', m.mime) ORDER BY m.criada_em) "
         f"FROM midias m WHERE m.devolucao_id=d.id) AS midias {filtro} ORDER BY coalesce(c.recebida_em, d.criada_em) DESC, d.id DESC LIMIT %s OFFSET %s",
@@ -914,7 +962,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/", pagina), Route("/saude", saude),
     Route("/api/entrar", api_entrar, methods=["POST"]), Route("/api/primeiro", api_primeiro, methods=["POST"]),
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
-    Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
+    Route("/api/painel", api_painel), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
