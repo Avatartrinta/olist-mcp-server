@@ -54,6 +54,13 @@ class ClienteMCP:
             # pistas para achar o erro sem mostrar o token
             print(f"{self.nome}: 401, token com {len(self.token)} caracteres, servidor diz {r.text[:120]!r}, "
                   f"autenticação {r.headers.get('www-authenticate', '')[:160]!r}", flush=True)
+            iguais = [n for n in ("SHOPEE", "OLIST") if limpar_token(os.environ.get(n + "_MCP_TOKEN", "")) == self.token]
+            corpo = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "devolucoes", "version": "1"}}}
+            for cab in ("Authorization", "X-API-Key", "X-MCP-Secret", "X-MCP-Token", "X-Secret"):
+                t = await self.http.post(self.url, json=corpo, headers={cab: self.token, "Accept": "application/json, text/event-stream"})
+                print("diagnóstico", self.nome, cab, t.status_code, flush=True)
+            print("diagnóstico", self.nome, "igual ao token de", iguais, "só hexa:", bool(re.fullmatch("[0-9a-f]+", self.token)), flush=True)
             raise CanalErro("token recusado")
         if r.status_code >= 400:
             raise CanalErro(f"servidor respondeu {r.status_code} ao iniciar")
