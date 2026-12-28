@@ -74,7 +74,7 @@ function telaEntrar() {
 const DESENHOS = {
   painel: 'M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z', lista: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
   receber: 'M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 8v8M12 8v8M16 8v8',
-  fotos: 'M4 8h3l2-3h6l2 3h3v11H4zM12 16.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', dados: 'M5 20V11M12 20V4M19 20v-6', conta: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5',
+  chegadas: 'M3 6h11v10H3zM14 10h4l3 3v3h-7zM7 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM17 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4z', fotos: 'M4 8h3l2-3h6l2 3h3v11H4zM12 16.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', dados: 'M5 20V11M12 20V4M19 20v-6', conta: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5',
   certo: 'M5 12.5l4.5 4.5L19 7.5', seta: 'M9 6l6 6-6 6',
 };
 function icone(nome) {
@@ -88,13 +88,14 @@ function moldura(aba, ...conteudo) {
   const bt = (id, texto) => h('button', { 'aria-current': aba === id ? 'page' : null, class: id === 'receber' ? 'principal' : null, onclick: () => { location.hash = id; } }, icone(id), h('span', {}, texto));
   app.replaceChildren(
     h('header', { class: 'topo' }, h('button', { class: 'marca', 'aria-label': 'PLIAR, ir para o painel', onclick: () => { location.hash = 'painel'; } }, logo(), h('span', {}, 'Devoluções')),
-      h('button', { class: 'so-cel', 'aria-label': 'Conta', 'aria-current': aba === 'conta' ? 'page' : null, onclick: () => { location.hash = 'conta'; } }, icone('conta'))),
-    h('nav', { class: 'menu', 'aria-label': 'Menu' }, bt('painel', 'Painel'), bt('lista', 'Devoluções'), bt('receber', 'Receber'), bt('fotos', 'Fotos'), bt('dados', 'Relatório'), bt('conta', 'Conta')),
+      h('div', {}, [['fotos', 'Fotos'], ['conta', 'Conta']].map(([id, t]) => h('button', { class: 'so-cel', 'aria-label': t, 'aria-current': aba === id ? 'page' : null, onclick: () => { location.hash = id; } }, icone(id))))),
+    h('nav', { class: 'menu', 'aria-label': 'Menu' }, bt('painel', 'Painel'), bt('chegadas', 'Chegadas'), bt('receber', 'Receber'), bt('lista', 'Devoluções'), bt('dados', 'Relatório'), bt('fotos', 'Fotos'), bt('conta', 'Conta')),
     h('main', {}, ...conteudo));
 }
 const carregando = () => h('p', { class: 'vazio' }, 'Carregando');
 
 // ---------- peças comuns ----------
+const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
 function cartao(d) {
   const it = d.itens[0], foto = it?.imagem;
   return h('li', {}, h('button', { class: 'item', onclick: () => { location.hash = 'devolucao/' + d.id; } },
@@ -122,6 +123,7 @@ const nDevolucoes = n => `${n} ${n === 1 ? 'devolução' : 'devoluções'}`;
 const TAREFAS = [
   ['responder', 'Responder no canal', 'O marketplace espera a nossa resposta e tem prazo.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
+  ['atrasadas', 'Cobrar as atrasadas', 'Passaram da previsão ou pararam no caminho.'],
   ['registrar', 'Registrar no C Return', 'FBA Onsite já conferido. Falta registrar no portal da Amazon.', true],
   ['nota', 'Fazer a nota de devolução', 'Produto conferido, sem nota de devolução autorizada no Olist.'],
   ['contestando', 'Acompanhar contestações', 'Contestamos e o canal ainda não respondeu.'],
@@ -140,7 +142,7 @@ async function telaPainel() {
     h('div', { class: 'cabeca' }, h('div', {}, h('h1', {}, `Olá, ${r.usuario.nome}`), h('p', { class: 'suave' }, abertas.length ? 'Comece pela primeira tarefa da lista.' : 'Tudo em dia por aqui.')),
       h('button', { class: 'botao cheio grande', onclick: () => { location.hash = 'receber'; } }, icone('receber'), 'Receber devolução')),
     h('section', {}, h('h2', {}, 'O que fazer agora'),
-      h('ol', { class: 'tarefas' }, abertas.map(([id, titulo, ajuda, urgente]) => h('li', {}, h('button', { class: 'tarefa' + (urgente ? ' urgente' : ''), onclick: () => irLista(id) },
+      h('ol', { class: 'tarefas' }, abertas.map(([id, titulo, ajuda, urgente]) => h('li', {}, h('button', { class: 'tarefa' + (urgente ? ' urgente' : ''), onclick: () => id === 'atrasadas' ? (location.hash = 'chegadas') : irLista(id) },
         h('strong', {}, String(k[id])), h('span', { class: 'texto' }, h('span', { class: 'forte' }, titulo), h('span', { class: 'suave' }, ajuda)), icone('seta'))))),
       emDia.length > 0 && h('p', { class: 'suave em-dia' }, icone('certo'), 'Em dia: ' + emDia.map(([, t]) => t.toLowerCase().replace('c return', 'C Return')).join(', ') + '.'),
       k.vencidas > 0 && h('p', { class: 'suave' }, `${nDevolucoes(k.vencidas)} já com prazo vencido, sem conferência no app. `, h('button', { class: 'elo', onclick: () => irLista('vencidas') }, 'Ver lista'))),
@@ -157,10 +159,54 @@ async function telaPainel() {
       h('section', { class: 'cartao' }, h('h2', {}, 'O que mais volta'), r.produtos.length ? barras(r.produtos) : h('p', { class: 'suave' }, 'Sem devoluções no período.'))));
 }
 
+// ---------- chegadas ----------
+const dias = v => Math.floor((Date.now() - new Date(v)) / 864e5);
+const haDias = n => n < 1 ? 'hoje' : n === 1 ? 'há 1 dia' : `há ${n} dias`;
+const GRUPOS = [
+  ['entregues', 'Entregues e ainda não bipadas', 'O canal diz que o pacote já está na Pliar. Se não estiver na bancada, procure e fale com a transportadora.', 'Nenhuma entrega sem bipe.'],
+  ['atrasadas', 'Atrasadas ou paradas', 'Passaram da previsão ou estão há mais de 5 dias sem movimento. Cobre do canal com o rastreio.', 'Nenhuma atrasada.'],
+  ['caminho', 'A caminho', 'Dentro do prazo, na ordem em que devem chegar.', 'Nada a caminho.'],
+  ['postar', 'Comprador ainda não postou', 'Devolução aberta, sem postagem. Se o comprador não postar no prazo, o canal costuma encerrar.', 'Nenhuma esperando postagem.'],
+  ['antigas', 'Entregues antes do app', 'Entregues até 26/12, antes de o app começar. Podem já ter passado pela bancada sem bipe.', 'Nenhuma.'],
+];
+function chegada(d) {
+  const quando = d.entregue_em || (d.etapa === 'chegou' ? null : undefined), it = d.itens[0], copiar1 = h('button', { class: 'elo', onclick: () => copiar(d.rastreio) }, 'Copiar rastreio');
+  const etq = d.etapa === 'chegou' ? h('span', { class: 'etq' + (d.grupo === 'entregues' && quando && dias(quando) >= 1 ? ' urgente' : '') }, quando ? `Entregue ${data(quando)}${dias(quando) >= 1 ? ', ' + haDias(dias(quando)) : ''}` : 'Entregue, sem data')
+    : d.grupo === 'postar' ? d.postar_ate && h('span', { class: 'etq' + (dias(d.postar_ate) >= 0 ? ' atencao' : '') }, `Postar até ${data(d.postar_ate)}`)
+      : d.previsao && new Date(d.previsao) < new Date() ? h('span', { class: 'etq urgente' }, `Previsão era ${data(d.previsao)}`)
+        : d.grupo === 'atrasadas' ? h('span', { class: 'etq urgente' }, d.movimento_em ? `Parada ${haDias(dias(d.movimento_em))}` : `Postada ${haDias(dias(d.postada_em))}`)
+          : h('span', { class: 'etq' }, d.previsao ? `Chega até ${data(d.previsao)}` : 'Sem previsão');
+  return h('li', { class: 'cartao chegada' }, h('button', { class: 'abrir', onclick: () => { location.hash = 'devolucao/' + d.id; } },
+    h('span', { class: 'linha' }, h('span', { class: 'canal' }, d.canal), etq),
+    h('span', { class: 'com-foto' }, it?.imagem && h('img', { src: it.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'texto' },
+      h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado'), h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`))),
+    d.etapa === 'caminho' && d.movimento && h('span', { class: 'suave quebra' }, `${data(d.movimento_em)}: ${d.movimento}`)),
+    d.rastreio && h('div', { class: 'linha rastreio' }, h('span', { class: 'quebra' }, d.rastreio), copiar1));
+}
+async function telaChegadas(canal) {
+  const vez = ++estado.vez;
+  moldura('chegadas', carregando());
+  let r;
+  try { r = await api('chegadas?' + new URLSearchParams({ canal })); } catch (e) { if (vez === estado.vez) moldura('chegadas', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const total = r.por_canal.reduce((s, c) => s + c.n, 0);
+  moldura('chegadas', h('h1', {}, 'Chegadas'), h('p', { class: 'suave' }, 'O que está voltando para a Pliar e o que já deveria ter chegado.'), ...avisosDosCanais(r.canais),
+    h('div', { class: 'numeros resumo' }, GRUPOS.slice(0, 4).map(([g, t]) => h('button', { class: 'cartao numero-grande' + (g === 'atrasadas' && r.grupos[g].length ? ' alerta' : ''), onclick: () => document.getElementById('g-' + g).scrollIntoView({ behavior: 'smooth' }) }, h('strong', {}, String(r.grupos[g].length)), h('span', { class: 'forte' }, t)))),
+    h('div', { class: 'abas canais-abas', role: 'group', 'aria-label': 'Marketplace' }, [{ canal: '', n: total }, ...r.por_canal].map(c =>
+      h('button', { 'aria-pressed': String(canal === c.canal), onclick: () => { location.hash = 'chegadas' + (c.canal ? '/' + encodeURIComponent(c.canal) : ''); } }, c.canal || 'Todos os canais', h('span', {}, String(c.n))))),
+    h('p', { class: 'nota' }, 'Amazon: ela não libera para o app a lista de devoluções do FBA Onsite nem do envio próprio. Esses pacotes só aparecem depois de bipados aqui, então acompanhe a chegada deles no portal da Amazon.'),
+    r.armazem > 0 && h('p', { class: 'suave' }, `Mais ${nDevolucoes(r.armazem)} do Mercado Livre nos últimos 30 dias vão para o armazém do canal e não passam pela Pliar.`),
+    GRUPOS.map(([g, t, ajuda, vazio]) => {
+      const itens = r.grupos[g], corpo = itens.length ? h('ul', { class: 'lista' }, itens.map(chegada)) : h('p', { class: 'vazio' }, vazio);
+      if (g === 'antigas') return itens.length > 0 && h('details', { id: 'g-' + g }, h('summary', {}, `${t} (${itens.length})`), h('p', { class: 'suave' }, ajuda), corpo);
+      return h('section', { id: 'g-' + g }, h('h2', {}, `${t} (${itens.length})`), h('p', { class: 'suave' }, ajuda), corpo);
+    }));
+}
+
 // ---------- lista ----------
-const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
-const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const ABAS = [['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no C Return'], ['nota', 'Falta a nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
+const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no C Return.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
+const EXPLICA = { responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'Registre no portal C Return da Amazon e marque aqui.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 async function telaLista(filtro, canal) {
   const vez = ++estado.vez;
   if (!VAZIO[filtro]) filtro = 'conferir';
@@ -198,10 +244,24 @@ async function telaReceber() {
   const ok = h('button', { class: 'botao' }, 'Buscar');
   const resultado = h('div', {}), corpo = h('div', {});
   const buscar = codigo => com(ok, 'Buscando', async () => { resultado.replaceChildren(); mostrarBusca(await api('buscar', { codigo }), resultado); });
+  // sem "capture", o iPhone oferece tirar a foto na hora ou escolher uma já tirada
+  const arquivo = h('input', { type: 'file', accept: 'image/*', 'aria-label': 'Ler foto da etiqueta', onchange: async () => {
+    const arq = arquivo.files[0]; arquivo.value = '';
+    if (!arq) return;
+    resultado.replaceChildren(h('p', { class: 'nota', role: 'status' }, 'Lendo a etiqueta. Leva alguns segundos.')); foto.classList.add('ocupado'); arquivo.disabled = true;
+    try {
+      const r = await enviarFoto('/api/etiqueta', await reduzirFoto(arq, 2400));
+      if (vez !== estado.vez) return;
+      if (r.lidos[0]) campo.value = r.lidos[0];
+      resultado.replaceChildren(); mostrarEtiqueta(r, resultado);
+    } catch (e) { resultado.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); } finally { foto.classList.remove('ocupado'); arquivo.disabled = false; }
+  } });
+  const foto = h('label', { class: 'botao grande' }, icone('fotos'), 'Ler foto da etiqueta', arquivo);
   moldura('receber', h('h1', {}, 'Receber devolução'),
-    h('ol', { class: 'passos' }, ['Bipe a etiqueta', 'Confira e fotografe', 'Veja a nota de devolução', 'Anote o resultado'].map((t, i) => h('li', {}, h('b', {}, String(i + 1)), t))),
+    h('ol', { class: 'passos' }, ['Bipe ou fotografe a etiqueta', 'Confira e fotografe', 'Faça a nota de devolução', 'Anote o resultado'].map((t, i) => h('li', {}, h('b', {}, String(i + 1)), t))),
     h('section', { class: 'cartao ler' },
       h('button', { class: 'botao cheio grande', onclick: () => abrirCamera(c => { campo.value = c.slice(0, 200); buscar(c); }) }, icone('receber'), 'Bipar etiqueta'),
+      foto,
       h('form', { onsubmit: ev => { ev.preventDefault(); if (campo.value.trim()) buscar(campo.value); } }, campo, ok)),
     resultado, corpo);
   if (matchMedia('(pointer:fine)').matches) campo.focus(); // no computador o leitor USB digita direto aqui
@@ -211,6 +271,13 @@ async function telaReceber() {
     estado.usuario = d.usuario;
     corpo.replaceChildren(h('h2', {}, `Entregues esperando conferência (${d.devolucoes.length})`), d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(cartao)) : h('p', { class: 'vazio' }, VAZIO.conferir));
   } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
+}
+// A foto pode ser lida errado: mostra o que leu e a pessoa confirma tocando na devolução.
+function mostrarEtiqueta(r, onde) {
+  const caixa = h('div', {});
+  if (r.devolucoes.length) caixa.append(h('p', {}, h('strong', {}, r.devolucoes.length === 1 ? 'É esta devolução? ' : 'Qual destas é a sua? '), 'Confira o pedido com a etiqueta e toque para abrir.'), h('ul', { class: 'lista' }, r.devolucoes.map(cartao)));
+  else mostrarBusca(r, caixa);
+  onde.replaceChildren(h('section', { style: 'margin-bottom:1.2rem' }, r.lidos.length > 0 && h('p', { class: 'nota boa' }, 'Li na etiqueta: ', h('span', { class: 'forte quebra' }, r.lidos.join(' · ')), '. Se estiver errado, corrija no campo acima e busque.'), caixa));
 }
 function mostrarBusca(r, onde) {
   if (r.devolucoes.length === 1) { location.hash = 'devolucao/' + r.devolucoes[0].id; return; }
@@ -288,11 +355,19 @@ async function abrirCamera(aoLer) {
 }
 
 // ---------- conferência ----------
-async function reduzirFoto(arq) {
+async function enviarFoto(caminho, arq) {
+  let x;
+  try { x = await fetch(caminho, { method: 'POST', headers: { 'X-Devolucoes': '1', 'Content-Type': 'application/octet-stream' }, body: arq }); } catch { throw new Error('Sem internet: a foto não subiu. Tente de novo.'); }
+  const j = await x.json().catch(() => ({}));
+  if (x.status === 401) { estado.usuario = null; telaEntrar(); }
+  if (!x.ok) throw new Error(j.erro || 'A foto não subiu.');
+  return j;
+}
+async function reduzirFoto(arq, lado = 1920) {
   if (!arq.type.startsWith('image/')) return arq;
   try {
     const img = await createImageBitmap(arq, { imageOrientation: 'from-image' });
-    const e = Math.min(1, 1920 / Math.max(img.width, img.height));
+    const e = Math.min(1, lado / Math.max(img.width, img.height));
     const c = h('canvas', { width: Math.round(img.width * e), height: Math.round(img.height * e) });
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
     return await new Promise(r => c.toBlob(b => r(b || arq), 'image/jpeg', .85));
@@ -355,14 +430,15 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
       avisar('Conferência salva.'); desenharDetalhe(n, resultado); scrollTo(0, 0);
     });
   };
-  const copiar = t => navigator.clipboard?.writeText(t).then(() => avisar('Copiado.'), () => avisar('Não consegui copiar.'));
   const registro = c && d.canal === 'Amazon FBA Onsite' && h('button', { class: 'botao', style: 'margin-top:.6rem', onclick: () => com(registro, 'Salvando', async () => {
     desenharDetalhe(await api(`devolucoes/${d.id}/registrar`, { feito: !c.registrada_em }), resultado); }) }, c.registrada_em ? 'Desfazer' : 'Já registrei no C Return');
   const blocoNota = h('div', {}, r.nota_devolucao
     ? h('p', {}, h('span', { class: 'forte' }, `Nota ${r.nota_devolucao.numero}`), ` · ${r.nota_devolucao.situacao} · ${reais(r.nota_devolucao.valor)}`)
     : h('p', { class: 'suave' }, c ? 'Ainda não há nota de devolução deste pedido no Olist.' : 'Aparece aqui depois da conferência.'));
-  if (c && !r.nota_devolucao && c.estado !== 'vazio') {
-    const ver = h('button', { class: 'botao', onclick: () => com(ver, 'Montando', async () => { blocoNota.replaceChildren(notaPreenchida(await api(`devolucoes/${d.id}/nota`))); }) }, 'Ver nota preenchida');
+  if (r.emissao?.detalhe) blocoNota.append(h('p', { class: 'nota urgente' }, r.emissao.detalhe));
+  // a nota que este app criou e não chegou a transmitir pode ser retomada
+  if (c && c.estado !== 'vazio' && (!r.nota_devolucao || (r.emissao && r.emissao.estado !== 'transmitida'))) {
+    const ver = h('button', { class: 'botao cheio', onclick: () => com(ver, 'Montando', async () => { blocoNota.replaceChildren(notaPreenchida(await api(`devolucoes/${d.id}/nota`), d.id, resultado)); }) }, 'Fazer nota de devolução');
     blocoNota.append(ver);
   }
   moldura('receber',
@@ -387,6 +463,8 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
             d.rastreio && h('tr', {}, h('td', {}, 'Rastreio'), h('td', { class: 'quebra', style: 'white-space:normal' }, d.rastreio)),
             h('tr', {}, h('td', {}, 'Situação'), h('td', {}, ETAPA[d.etapa] || d.etapa)),
             h('tr', {}, h('td', {}, 'Valor'), h('td', {}, reais(d.valor))),
+            d.etapa === 'caminho' && d.previsao && h('tr', {}, h('td', {}, 'Previsão de chegada'), h('td', {}, data(d.previsao))),
+            d.entregue_em && h('tr', {}, h('td', {}, 'Entregue em'), h('td', {}, hora(d.entregue_em))),
             d.nota?.numero && h('tr', {}, h('td', {}, 'Nota de venda'), h('td', {}, d.nota.numero)))),
           d.pedido && h('button', { class: 'botao', onclick: () => copiar(d.pedido) }, 'Copiar pedido')),
         pecas.length > 0 && h('section', { class: 'cartao' }, h('h2', {}, d.nota?.pecas?.length ? 'Peças que devem estar no pacote' : 'Produtos que devem estar no pacote'),
@@ -407,17 +485,40 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
         h('label', { for: 'obs' }, 'Observação'), obs, h('div', { style: 'margin-top:1rem' }, salvar))),
     h('div', { class: 'duas', style: 'margin-top:1rem' }, h('section', { class: 'cartao', id: 'nota' }, h('h2', {}, 'Nota de devolução'), blocoNota), resultado));
 }
-function notaPreenchida(n) {
+function notaPreenchida(n, id, resultado) {
+  const ciente = n.avisos.length > 0 && h('input', { type: 'checkbox', id: 'ciente' });
+  const acao = h('div', { style: 'margin-top:1rem' });
+  const inicio = () => {
+    const b = h('button', { class: 'botao cheio grande', onclick: () => {
+      if (ciente && !ciente.checked) { avisar('Leia os avisos e marque que está de acordo.'); return; }
+      const sim = h('button', { class: 'botao cheio' }, 'Sim, transmitir'), nao = h('button', { class: 'botao', onclick: inicio }, 'Voltar');
+      sim.onclick = async () => {
+        nao.disabled = true;
+        await com(sim, 'Transmitindo', async () => {
+          let r;
+          try { r = await api(`devolucoes/${id}/nota/transmitir`, { confirmo: true, total: n.total, ciente: !!ciente?.checked }); }
+          catch (e) { acao.replaceChildren(h('p', { class: 'nota urgente', role: 'alert' }, e.message), h('button', { class: 'botao', onclick: () => telaDetalhe(id) }, 'Atualizar')); return; }
+          desenharDetalhe(r, resultado); document.getElementById('nota').scrollIntoView(); avisar(`Nota ${r.nota_devolucao.numero}: ${r.nota_devolucao.situacao}.`);
+        });
+      };
+      acao.replaceChildren(h('div', { class: 'nota', role: 'alert' }, h('strong', {}, `Transmitir esta nota de ${reais(n.total)} à Sefaz?`), h('p', {}, 'Ela passa a valer na hora. Para desfazer, só cancelando no Olist.'), h('div', { class: 'linha', style: 'justify-content:flex-start' }, sim, nao)));
+    } }, 'Criar e transmitir a nota');
+    acao.replaceChildren(b);
+  };
+  if (n.impede.length) acao.append(h('p', { class: 'nota urgente' }, 'Esta nota não pode ser feita pelo app: ' + n.impede.join(' ')));
+  else if (!n.ligada) acao.append(h('p', { class: 'nota' }, 'Para o app transmitir, falta cadastrar a chave do Olist no Railway. Até lá, faça a nota no Olist.'));
+  else inicio();
   const linha = (a, b) => h('tr', {}, h('td', {}, a), h('td', { class: 'quebra', style: 'white-space:normal' }, b));
   const cfops = [...new Set(n.itens.map(i => i.cfop).filter(Boolean))].join(', ');
   return h('div', {},
-    h('p', { class: 'nota' }, 'Só para conferir: esta nota ainda não existe no Olist.'),
+    h('p', { class: 'nota' }, 'Confira os dados. A nota só é criada quando você confirmar no fim.'),
     n.avisos.map(a => h('p', { class: 'nota urgente' }, a)),
     h('table', {}, h('tbody', {}, linha('Natureza', n.natureza), linha('CFOP', cfops || 'Confirmar'), linha('Finalidade', n.finalidade), linha('Cliente', `O mesmo da nota ${n.venda.numero}`),
       linha('Nota de venda', `${n.venda.numero}, de ${n.venda.data.split('-').reverse().join('/')}`), linha('Chave da venda', n.venda.chave), linha('Frete', n.frete))),
     h('h3', {}, 'Produtos'),
     h('table', {}, h('tbody', {}, n.itens.map(i => h('tr', {}, h('td', { class: 'quebra' }, `${i.quantidade}x ${i.nome}`, h('div', { class: 'suave' }, `${i.codigo} · NCM ${i.ncm}`)), h('td', {}, reais(i.total)))),
-      n.desconto > 0 && linha('Desconto', '− ' + reais(n.desconto)), h('tr', {}, h('td', { class: 'forte' }, 'Total da nota'), h('td', { class: 'forte' }, reais(n.total))))));
+      n.desconto > 0 && linha('Desconto', '− ' + reais(n.desconto)), h('tr', {}, h('td', { class: 'forte' }, 'Total da nota'), h('td', { class: 'forte' }, reais(n.total))))),
+    ciente && h('label', { class: 'ciente' }, ciente, 'Li os avisos e quero emitir assim mesmo.'), acao);
 }
 function blocoResultado(r) {
   const d = r.devolucao, x = r.resultado, f = { contestacao: x?.contestacao };
@@ -525,6 +626,7 @@ function irPara() {
   else if (t === 'dados') telaDados();
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();
+  else if (t === 'chegadas') telaChegadas(decodeURIComponent(id || ''));
   else if (t === 'lista') telaLista(id || 'conferir', decodeURIComponent(canal || ''));
   else telaPainel();
 }

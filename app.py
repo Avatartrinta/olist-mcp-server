@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -86,6 +87,9 @@ CREATE TABLE IF NOT EXISTS devolucoes (
   fotos_comprador jsonb NOT NULL DEFAULT '[]', nota jsonb, manual boolean NOT NULL DEFAULT false,
   sincronizada_em timestamptz NOT NULL DEFAULT now(), UNIQUE (canal, chave));
 ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS completa boolean NOT NULL DEFAULT false;
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS postar_ate timestamptz, ADD COLUMN IF NOT EXISTS postada_em timestamptz,
+  ADD COLUMN IF NOT EXISTS previsao timestamptz, ADD COLUMN IF NOT EXISTS entregue_em timestamptz, ADD COLUMN IF NOT EXISTS movimento_em timestamptz,
+  ADD COLUMN IF NOT EXISTS movimento text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS acompanhada_em timestamptz;
 CREATE INDEX IF NOT EXISTS devolucoes_codigos ON devolucoes USING gin (codigos);
 CREATE INDEX IF NOT EXISTS devolucoes_pedido ON devolucoes (pedido);
 CREATE TABLE IF NOT EXISTS conferencias (
@@ -105,6 +109,9 @@ CREATE TABLE IF NOT EXISTS resultados (
 CREATE TABLE IF NOT EXISTS notas_devolucao (
   id bigint PRIMARY KEY, numero text NOT NULL, situacao text NOT NULL, emitida_em date, valor numeric(12,2) NOT NULL DEFAULT 0,
   venda_chave text NOT NULL, pedido text NOT NULL);
+CREATE TABLE IF NOT EXISTS emissoes (
+  devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
+  estado text NOT NULL, nota_id bigint, detalhe text NOT NULL DEFAULT '', em timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
@@ -145,10 +152,17 @@ async def gravar(d: dict, completa: bool = True) -> int:
     return r["id"]
 
 
+async def acompanhar(id_dev: int, p: dict) -> None:
+    """Guarda o percurso da volta: postagem, previsão, último movimento e entrega."""
+    await sql("UPDATE devolucoes SET postada_em=coalesce(%s, postada_em), previsao=coalesce(%s, previsao), entregue_em=coalesce(%s, entregue_em), "
+              "movimento_em=%s, movimento=%s, acompanhada_em=now() WHERE id=%s",
+              (p["postada_em"], p["previsao"], p["entregue_em"], p["movimento_em"], p["movimento"], id_dev))
+
+
 async def sincronizar_shopee() -> int:
     agora = int(time.time())
     ini, n = agora - DIAS_HISTORICO * 86400, 0
-    entregues = {r["chave"] for r in await sql("SELECT chave FROM devolucoes WHERE canal='Shopee' AND etapa='chegou'")}
+    entregues = {r["chave"]: r["entregue_em"] for r in await sql("SELECT chave, entregue_em FROM devolucoes WHERE canal='Shopee' AND etapa='chegou'")}
     while ini < agora:
         fim = min(ini + 14 * 86400, agora)
         pagina = 0
@@ -158,14 +172,17 @@ async def sincronizar_shopee() -> int:
             for x in r.get("return") or []:
                 chave = str(x["return_sn"])
                 entregue = chave in entregues
-                d = canais.normaliza_shopee(x, entregue)
-                if d["etapa"] == "caminho" and d["rastreio"]:
+                d, t = canais.normaliza_shopee(x, entregue), None
+                if d["rastreio"] and (d["etapa"] == "caminho" or d["etapa"] == "chegou" and not entregues.get(chave)):
                     t = await canais.talvez(canais.shopee_get("/api/v2/returns/get_reverse_tracking_info", {"return_sn": chave}))
-                    if t is None and await sql("SELECT 1 FROM devolucoes WHERE canal='Shopee' AND chave=%s", (chave,), um=True):
+                    if t is None and not entregue and await sql("SELECT 1 FROM devolucoes WHERE canal='Shopee' AND chave=%s", (chave,), um=True):
                         continue
                     if (t or {}).get("reverse_logistics_status") == "LOGISTICS_DELIVERY_DONE":
                         d = canais.normaliza_shopee(x, True)
-                await gravar(d)
+                ident = await gravar(d)
+                await sql("UPDATE devolucoes SET postar_ate=%s WHERE id=%s", (canais.ts(x.get("return_ship_due_date")), ident))
+                if t:
+                    await acompanhar(ident, canais.percurso_shopee(t))
                 n += 1
             if not r.get("more"):
                 break
@@ -184,7 +201,7 @@ async def complemento(caminho: str) -> tuple[dict | None, bool]:
 
 async def sincronizar_ml() -> int:
     corte = datetime.datetime.now(UTC) - datetime.timedelta(days=DIAS_HISTORICO)
-    vistos = {r["chave"]: r for r in await sql("SELECT chave, canal_em, etapa, completa FROM devolucoes WHERE canal='Mercado Livre'")}
+    vistos = {r["chave"]: r for r in await sql("SELECT chave, canal_em, etapa, completa, acompanhada_em FROM devolucoes WHERE canal='Mercado Livre'")}
     n = 0
     for situacao in ("opened", "closed"):
         for pagina in range(20):
@@ -196,7 +213,8 @@ async def sincronizar_ml() -> int:
                     continue
                 antes = vistos.get(str(c["id"]))
                 # entregue, encerrada e sem mudança desde a última leitura: nada a buscar
-                if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder"):
+                if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder") \
+                        and (antes["etapa"] != "chegou" or antes["acompanhada_em"]):
                     continue
                 base = f"/post-purchase/v1/claims/{c['id']}"
                 try:
@@ -214,7 +232,14 @@ async def sincronizar_ml() -> int:
                     continue
                 detalhe, ok2 = await complemento(base + "/detail")
                 reputacao, ok3 = await complemento(base + "/affects-reputation")
-                await gravar(canais.normaliza_ml(c, retorno, detalhe, pedido, reputacao), completa=ok1 and ok2 and ok3)
+                d = canais.normaliza_ml(c, retorno, detalhe, pedido, reputacao)
+                ident = await gravar(d, completa=ok1 and ok2 and ok3)
+                envio = next((s.get("shipment_id") for s in (retorno or {}).get("shipments") or [] if (s.get("destination") or {}).get("name") == "seller_address"), None)
+                if envio and d["etapa"] in ("caminho", "chegou"):
+                    historia, ok4 = await complemento(f"/shipments/{envio}/history")
+                    previsao, ok5 = await complemento(f"/shipments/{envio}/lead_time")
+                    if ok4 and ok5:
+                        await acompanhar(ident, canais.percurso_ml(historia or {}, previsao or {}))
                 n += 1
             if len(dados) < 50 or canais.ts(dados[-1]["last_updated"]) < corte:
                 break
@@ -229,7 +254,7 @@ async def sincronizar_olist() -> int:
     n = 0
     for dias in range(0, 20 if completo else DIAS_HISTORICO, 10):
         fim = hoje - datetime.timedelta(days=dias)
-        for x in await canais.notas_de_devolucao(fim - datetime.timedelta(days=9), fim):
+        for x in await canais.notas_de_devolucao(fim - datetime.timedelta(days=9), fim, tem):
             n += 1
             if x["id"] in tem:
                 await sql("UPDATE notas_devolucao SET numero=%s, situacao=%s, valor=%s WHERE id=%s", (x["numero"], x["situacao"], x["valor"], x["id"]))
@@ -237,6 +262,11 @@ async def sincronizar_olist() -> int:
             chave, pedido = await canais.venda_da_devolucao(x["id"])
             await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
                       "ON CONFLICT (id) DO NOTHING", (x["id"], x["numero"], x["situacao"], x["emitida_em"], x["valor"], chave, pedido))
+    # nota do app que a Sefaz rejeitou depois, ou que foi cancelada no Olist: volta a aceitar nova tentativa
+    await sql("UPDATE emissoes e SET estado='conferir', detalhe='A Sefaz rejeitou a nota ' || n.numero || '. Veja o motivo no Olist.' "
+              "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='5'")
+    await sql("UPDATE emissoes e SET estado='erro', nota_id=NULL, detalhe='A nota ' || n.numero || ' foi cancelada no Olist.' "
+              "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='3'")
     # só depois de ler o histórico inteiro sem erro as próximas leituras olham apenas os últimos dias
     await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES ('notas de devolução', now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()")
     return n
@@ -390,11 +420,16 @@ async def api_equipe(req: Request):
 # ---------- devoluções ----------
 
 VENCIDA = "(d.prazo < now() OR (d.prazo IS NULL AND d.etapa='chegou' AND d.canal_em < now() - interval '10 days'))"
+PARADA = "(d.movimento_em < now() - interval '5 days' OR (d.previsao IS NULL AND d.postada_em < now() - interval '15 days'))"
+ATRASADA = f"(d.postada_em IS NOT NULL AND coalesce(d.previsao < now() OR {PARADA}, false))"
+# o app começou nesse dia: pacote entregue antes pode ter passado pela bancada sem bipe
+INICIO_APP = "timestamptz '2026-12-27 00:00-03'"
 FILTROS = {
     "conferir": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
     "responder": "c.devolucao_id IS NULL AND d.etapa='responder' AND d.prazo > now()",
     "analise": "c.devolucao_id IS NULL AND d.etapa='analise'",
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
+    "atrasadas": f"c.devolucao_id IS NULL AND d.etapa='caminho' AND {ATRASADA}",
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
     "registrar": f"d.canal='{ONSITE}' AND c.devolucao_id IS NOT NULL AND c.registrada_em IS NULL",
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
@@ -497,17 +532,21 @@ def codigos_lidos(texto: str) -> list[str]:
 
 
 async def api_buscar(req: Request):
-    u = await usuario(req)
+    await usuario(req)
     texto = str((await corpo(req)).get("codigo") or "")
     cods = codigos_lidos(texto)
     if not cods:
         raise Recusa("Código curto demais. Digite o número do pedido inteiro.")
+    return saida(await procurar(cods))
+
+
+async def procurar(cods: list[str]) -> dict:
     r = await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE d.codigos && %s OR d.pedido = ANY(%s) ORDER BY d.criada_em DESC LIMIT 10", (cods, cods))
     if r:
-        return saida({"devolucoes": r})
+        return {"devolucoes": r}
     # Não veio dos canais: tenta achar a venda no Olist pelo número do pedido (vale para qualquer canal).
     if not canais.olist.configurado:
-        return saida({"devolucoes": [], "aviso": "Não achei nas devoluções lidas, e a busca de vendas no Olist ainda não está ligada."})
+        return {"devolucoes": [], "aviso": "Não achei nas devoluções lidas, e a busca de vendas no Olist ainda não está ligada."}
     amazon = [c for c in cods if re.fullmatch(r"70\d-\d{7}-\d{7}", c)]
     avulsa = {"codigo": (amazon or cods)[0][:200], "canais": CANAIS_AVULSOS}
     for cod in (amazon or [c for c in cods if re.fullmatch(r"[A-Z0-9-]{8,40}", c)])[:3]:
@@ -515,11 +554,121 @@ async def api_buscar(req: Request):
             nota = await canais.nota_de_venda(cod)
         except CanalErro as e:
             log("busca olist", e)
-            return saida({"devolucoes": [], "avulsa": avulsa, "aviso": "O Olist não respondeu agora. Tente de novo em instantes."})
+            return {"devolucoes": [], "avulsa": avulsa, "aviso": "O Olist não respondeu agora. Tente de novo em instantes."}
         if nota:
-            return saida({"devolucoes": [], "venda": {"pedido": cod, "canal": nota["canal"] or "Outro", "numero": nota["numero"],
-                                                      "data": nota["data"], "valor": nota["valor"], "pecas": nota["pecas"]}})
-    return saida({"devolucoes": [], "avulsa": avulsa, "aviso": "Não achei esse código nas devoluções nem nas vendas. Confira o número do pedido."})
+            return {"devolucoes": [], "venda": {"pedido": cod, "canal": nota["canal"] or "Outro", "numero": nota["numero"],
+                                                      "data": nota["data"], "valor": nota["valor"], "pecas": nota["pecas"]}}
+    return {"devolucoes": [], "avulsa": avulsa, "aviso": "Não achei esse código nas devoluções nem nas vendas. Confira o número do pedido."}
+
+
+MAX_ETIQUETA = 20 * 1024 * 1024
+vez_da_leitura = asyncio.Semaphore(1)  # a leitura do texto usa bastante memória: uma por vez
+PARECIDOS = str.maketrans("OQDILSBZG", "000115826")
+
+
+def aplanar(texto: str) -> str:
+    """Só letras e números, juntando os que a leitura de texto costuma trocar (O e 0, I e 1)."""
+    return re.sub(r"[^A-Z0-9]", "", texto.upper()).translate(PARECIDOS)
+
+
+def pedidos_no_texto(linhas: list[str]) -> list[str]:
+    """Números com cara de pedido no texto impresso da etiqueta: Amazon, Shopee, Mercado Livre e TikTok."""
+    achados = []
+    for linha in linhas:
+        t = re.sub(r"\s+", "", linha.upper())
+        achados += [f"{a}-{b}-{c}" for a, b, c in re.findall(r"(?<!\d)(70\d)-?(\d{7})-?(\d{7})(?!\d)", t)]
+        achados += [s for s in re.findall(r"(?<!\d)2\d[01]\d[0-3]\d[0-9A-Z]{8}(?![0-9A-Z])", t) if re.search(r"[A-Z]", s)]
+        achados += re.findall(r"(?<!\d)(?:2000\d{12}|5\d{17})(?!\d)", t)
+    return list(dict.fromkeys(achados))
+
+
+async def ler_etiqueta(foto: bytes) -> dict:
+    async with vez_da_leitura:
+        p = await asyncio.create_subprocess_exec(sys.executable, str(BASE / "leitura.py"), stdin=asyncio.subprocess.PIPE,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            fora, erro = await asyncio.wait_for(p.communicate(foto), 45)
+        except TimeoutError:
+            raise Recusa("A leitura demorou demais. Tente uma foto mais de perto.", 504) from None
+        finally:
+            if p.returncode is None:
+                p.kill()
+                await p.wait()
+    try:
+        r = json.loads(fora)
+    except ValueError:
+        log("leitura da etiqueta falhou", p.returncode, erro.decode(errors="replace")[-300:])
+        raise Recusa("Não consegui ler a foto agora. Digite o número do pedido.", 502) from None
+    if r.get("erro"):
+        raise Recusa("Envie uma foto (JPG ou PNG) da etiqueta.")
+    return r
+
+
+async def conferir_leitura():
+    """Ao subir, lê o logo: o log mostra na hora se a leitura de foto funciona no servidor."""
+    t0 = time.time()
+    try:
+        r = await ler_etiqueta((BASE / "static" / "logo.png").read_bytes())
+        log(f"leitura de foto pronta: {r['linhas']} em {time.time() - t0:.1f}s")
+    except Exception as e:  # noqa: BLE001
+        log("leitura de foto com falha", type(e).__name__, str(e)[:200])
+
+
+async def api_etiqueta(req: Request):
+    """Lê a foto da etiqueta e procura a devolução. A foto e o texto lido, que têm dados do comprador, não são guardados."""
+    await usuario(req)
+    if not req.headers.get("x-devolucoes"):
+        raise Recusa("Formato inválido.")
+    foto = b""
+    async for bloco in req.stream():
+        foto += bloco
+        if len(foto) > MAX_ETIQUETA:
+            raise Recusa("Foto grande demais.", 413)
+    r = await ler_etiqueta(foto)
+    texto = "|".join(aplanar(x) for x in [*r["codigos"], *r["linhas"]])
+    chaves = list(dict.fromkeys(re.findall(r"(?<!\d)\d{44}(?!\d)", "|".join(re.sub(r"[\s.]", "", x) for x in [*r["codigos"], *r["linhas"]]))))
+    # primeiro o que já conhecemos: compara a etiqueta com os códigos de todas as devoluções
+    achadas, lidos = {}, []
+    for d in await sql("SELECT id, codigos, pedido, nota->>'chave' AS chave FROM devolucoes"):
+        for c in dict.fromkeys([*d["codigos"], d["pedido"]]):
+            if len(c) >= 9 and aplanar(c) in texto:
+                achadas[d["id"]] = True
+                lidos.append(c)
+        if d["chave"] and d["chave"] in chaves:
+            achadas[d["id"]] = True
+    pedidos = pedidos_no_texto(r["linhas"])
+    codigos = list(dict.fromkeys(c for x in r["codigos"] if len(x) <= 400 for c in codigos_lidos(x) if len(c) <= 60))
+    mostrar = list(dict.fromkeys([*lidos, *pedidos, *codigos]))[:6]
+    if achadas:
+        return saida({"lidos": mostrar, "devolucoes": await sql(f"SELECT {COLUNAS} {JUNCAO} WHERE d.id = ANY(%s) ORDER BY d.criada_em DESC LIMIT 10", (list(achadas),))})
+    for chave in chaves[:2]:
+        pedido = await canais.talvez(canais.pedido_da_chave(chave)) if canais.olist.configurado else None
+        if pedido:
+            pedidos.insert(0, pedido)
+            mostrar.insert(0, pedido)
+    if not pedidos and not codigos:
+        return saida({"lidos": [], "devolucoes": [], "aviso": "Não achei código nem pedido nesta foto. Chegue mais perto, com a etiqueta esticada e sem reflexo."})
+    return saida({"lidos": list(dict.fromkeys(mostrar)), **await procurar(list(dict.fromkeys([*pedidos, *codigos])))})
+
+
+async def api_chegadas(req: Request):
+    """Acompanhamento do que está voltando, na ordem do que precisa de atenção."""
+    await usuario(req)
+    p = req.query_params
+    onde, args = "c.devolucao_id IS NULL AND NOT d.manual", []
+    if p.get("canal"):
+        onde += " AND d.canal=%s"
+        args.append(p["canal"])
+    linhas = await sql(f"SELECT {COLUNAS}, d.postar_ate, d.postada_em, d.previsao, d.entregue_em, d.movimento_em, d.movimento, "
+                       f"coalesce({PARADA}, false) AS parada, CASE WHEN d.etapa='chegou' AND coalesce(d.entregue_em, d.canal_em) >= {INICIO_APP} THEN 'entregues' "
+                       f"WHEN d.etapa='chegou' THEN 'antigas' WHEN d.postada_em IS NULL THEN 'postar' WHEN {ATRASADA} THEN 'atrasadas' ELSE 'caminho' END AS grupo "
+                       f"{JUNCAO} WHERE {onde} AND d.etapa IN ('caminho', 'chegou') "
+                       "ORDER BY CASE WHEN d.etapa='chegou' THEN coalesce(d.entregue_em, d.canal_em) END DESC, d.previsao NULLS LAST, d.criada_em", args)
+    grupos = {g: [x for x in linhas if x["grupo"] == g] for g in ("entregues", "atrasadas", "caminho", "postar", "antigas")}
+    armazem = await sql("SELECT count(*) AS n FROM devolucoes WHERE etapa='armazem' AND criada_em > now() - interval '30 days'", um=True)
+    return saida({"grupos": grupos, "armazem": armazem["n"], "canais": await ligacoes(),
+                  "por_canal": await sql("SELECT d.canal, count(*) AS n FROM devolucoes d LEFT JOIN conferencias c ON c.devolucao_id=d.id "
+                                         "WHERE c.devolucao_id IS NULL AND NOT d.manual AND d.etapa IN ('caminho', 'chegou') GROUP BY 1 ORDER BY 2 DESC, 1")})
 
 
 async def api_nova(req: Request):
@@ -612,7 +761,8 @@ async def api_detalhe(req: Request):
     if nd:
         nd["situacao"] = canais.SITUACAO_NOTA.get(nd["situacao"], nd["situacao"])
     d.pop("codigos")
-    return saida({"devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c), "resultado": res, "nota_devolucao": nd,
+    em = await sql("SELECT estado, detalhe FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
+    return saida({"emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c), "resultado": res, "nota_devolucao": nd,
                   "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "destinos": DESTINOS}})
 
 
@@ -679,10 +829,8 @@ async def api_resultado(req: Request):
     return await api_detalhe(req)
 
 
-async def api_nota(req: Request):
-    """Nota de devolução preenchida a partir da venda, só para conferir. Nada é criado no Olist."""
-    await usuario(req)
-    d = await achar(req)
+async def nota_possivel(d: dict) -> dict:
+    """A nota só existe depois da conferência e com venda no Olist. Devolve a conferência."""
     c = await sql("SELECT estado, faltando FROM conferencias WHERE devolucao_id=%s", (d["id"],), um=True)
     if not c:
         raise Recusa("Conclua a conferência antes.")
@@ -690,13 +838,102 @@ async def api_nota(req: Request):
         raise Recusa("O pacote veio vazio: nenhuma mercadoria voltou, então não há o que lançar na nota de devolução.")
     if not (d["nota"] or {}).get("id"):
         raise Recusa("A nota de venda deste pedido não está no Olist. No FBA Classic, quem emite é a Amazon.")
+    return c
+
+
+def avisos_da_conferencia(r: dict, c: dict) -> dict:
+    if c["estado"] in ("trocado", "errado"):
+        r["avisos"].append("O produto que chegou não é o vendido, ou veio usado. Confira se esta nota deve mesmo ser emitida.")
+    return r
+
+
+async def api_nota(req: Request):
+    """Nota de devolução preenchida a partir da venda, só para conferir. Nada é criado no Olist."""
+    await usuario(req)
+    d = await achar(req)
+    c = await nota_possivel(d)
     try:
         r = await canais.rascunho_devolucao(d["nota"]["id"], c["faltando"])
     except CanalErro:
         raise Recusa("O Olist não respondeu agora. Tente de novo em instantes.", 502) from None
-    if c["estado"] in ("trocado", "errado"):
-        r["avisos"].append("O produto que chegou não é o vendido, ou veio usado. Confira se esta nota deve mesmo ser emitida.")
-    return saida(r)
+    return saida({**avisos_da_conferencia(r, c), "ligada": bool(canais.OLIST_V2_TOKEN)})
+
+
+async def api_transmitir(req: Request):
+    """Cria a nota de devolução no Olist e transmite à Sefaz. Só com a conferência feita e a confirmação de uma pessoa na tela."""
+    u = await usuario(req)
+    d, b = await achar(req), await corpo(req)
+    if b.get("confirmo") is not True:
+        raise Recusa("Confirme a nota antes de transmitir.")
+    c = await nota_possivel(d)
+    if not canais.OLIST_V2_TOKEN:
+        raise Recusa("Falta cadastrar a chave do Olist no Railway para o app criar a nota.")
+    antes = await sql("SELECT nota_id FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
+    nd = await sql(f"SELECT nd.numero FROM devolucoes d {NOTA_DEVOLUCAO} WHERE d.id=%s AND nd.numero IS NOT NULL", (d["id"],), um=True)
+    if nd and not (antes and antes["nota_id"]):
+        raise Recusa(f"Este pedido já tem a nota de devolução {nd['numero']}.", 409)
+    # uma emissão por devolução de cada vez; a que travou libera depois de 5 minutos
+    vaga = await sql("INSERT INTO emissoes (devolucao_id, usuario_id, estado) VALUES (%s, %s, 'andamento') ON CONFLICT (devolucao_id) DO UPDATE "
+                     "SET estado='andamento', usuario_id=EXCLUDED.usuario_id, em=now() WHERE emissoes.estado NOT IN ('andamento', 'transmitida') "
+                     "OR (emissoes.estado='andamento' AND emissoes.em < now() - interval '5 minutes') RETURNING nota_id", (d["id"], u["id"]), um=True)
+    if not vaga:
+        raise Recusa("Esta nota já foi transmitida ou está sendo transmitida agora.", 409)
+
+    async def parar(estado: str, detalhe: str, codigo: int = 409):
+        await sql("UPDATE emissoes SET estado=%s, detalhe=%s, em=now() WHERE devolucao_id=%s", (estado, detalhe, d["id"]))
+        await evento(d["id"], u, "nota de devolução parou", {"detalhe": detalhe})
+        raise Recusa(detalhe, codigo)
+
+    async def guardar(n: dict):
+        await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                  "ON CONFLICT (id) DO UPDATE SET numero=EXCLUDED.numero, situacao=EXCLUDED.situacao",
+                  (id_nota, str(n.get("numero") or ""), str(n.get("situacao") or "1"), datetime.datetime.now(BRT).date(), r["total"], r["venda"]["chave"], d["pedido"]))
+
+    id_nota = vaga["nota_id"]
+    try:
+        v = await canais.olist_get(f"/notas/{d['nota']['id']}", None, (3, 10))
+        r = avisos_da_conferencia(canais.montar_devolucao(v, c["faltando"]), c)
+        if r["impede"]:
+            await parar("erro", r["impede"][0])
+        if b.get("total") != r["total"]:
+            await parar("erro", "O valor da nota mudou. Abra a nota de novo e confira.")
+        if r["avisos"] and b.get("ciente") is not True:
+            await parar("erro", "Leia os avisos da nota e marque que está de acordo.")
+        if not id_nota:
+            ja = await canais.achar_devolucao(r["venda"]["chave"], r["total"])
+            if ja:  # feita à mão no Olist, ou por este app numa tentativa que ficou sem resposta
+                id_nota = ja["id"]
+                await guardar(ja)
+                if str(ja.get("situacao")) != "1":
+                    await sql("UPDATE emissoes SET estado='transmitida', nota_id=%s, detalhe='', em=now() WHERE devolucao_id=%s", (id_nota, d["id"]))
+                    return await api_detalhe(req)
+            else:
+                id_nota = await canais.criar_devolucao(v, r)
+                await evento(d["id"], u, "nota de devolução criada", {"nota": id_nota, "valor": r["total"]})
+            await sql("UPDATE emissoes SET nota_id=%s WHERE devolucao_id=%s", (id_nota, d["id"]))
+        n = await canais.olist_get(f"/notas/{id_nota}", None, (3, 10))
+        await guardar(n)
+        if str(n.get("situacao")) == "3":
+            await sql("UPDATE emissoes SET nota_id=NULL WHERE devolucao_id=%s", (d["id"],))
+            await parar("erro", f"A nota {n.get('numero')} foi cancelada no Olist. Toque de novo para criar outra.")
+        if str(n.get("situacao")) in ("1", "5"):
+            fora = canais.diferencas(n, v, r)
+            if fora:
+                await parar("conferir", f"A nota {n.get('numero')} foi criada, mas NÃO foi transmitida: ficou diferente do conferido em {', '.join(fora)}. Confira no Olist.")
+            t = await canais.transmitir(id_nota)
+            await guardar(t)
+        else:
+            t = {"numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao")), "recusa": ""}
+        if t["situacao"] in ("1", "5", "10"):
+            await parar("conferir", f"A nota {t['numero']} foi criada, mas a Sefaz não autorizou"
+                                    f"{': ' + t['recusa'] if t['recusa'] else ''}. Veja o motivo no Olist.")
+    except canais.SemResposta:
+        await parar("incerta", "O Olist não respondeu, e a nota pode ter sido criada. Espere um minuto e toque de novo: o app procura a nota antes de criar outra.", 502)
+    except CanalErro as e:
+        await parar("conferir" if id_nota else "erro", f"O Olist não concluiu: {str(e)[:200]}. {'A nota foi criada; toque de novo para transmitir.' if id_nota else 'Nenhuma nota foi criada.'}", 502)
+    await sql("UPDATE emissoes SET estado='transmitida', detalhe='', em=now() WHERE devolucao_id=%s", (d["id"],))
+    await evento(d["id"], u, "nota de devolução transmitida", {"nota": id_nota, "numero": t["numero"], "situacao": t["situacao"]})
+    return await api_detalhe(req)
 
 
 def tipo_real(inicio: bytes) -> str | None:
@@ -834,6 +1071,7 @@ def montar_excel(linhas: list[dict]) -> bytes:
         ("Valor da devolução", 14, real, lambda x: float(x["valor"])),
         ("Motivo", 28, None, lambda x: x["motivo"]), ("Texto do comprador", 45, None, lambda x: x["texto_comprador"]),
         ("Onde está", 24, None, lambda x: ETAPAS.get(x["etapa"], x["etapa"])), ("Prazo", 12, data, lambda x: dia(x["prazo"])),
+        ("Previsão de chegada", 12, data, lambda x: dia(x["previsao"])), ("Entregue em", 12, data, lambda x: dia(x["entregue_em"])),
         ("Recebida em", 12, data, lambda x: dia(x["recebida_em"])), ("Conferida por", 16, None, lambda x: x["por"]),
         ("Como chegou", 26, None, lambda x: ESTADOS.get(x["estado"])), ("Causa real", 20, None, lambda x: CAUSAS.get(x["causa"])),
         ("Peças faltando", 30, None, lambda x: lista(x["faltando"])), ("Destino do produto", 20, None, lambda x: DESTINOS.get(x["destino"])),
@@ -947,13 +1185,14 @@ async def vida(app):
     async with pool.connection() as con:
         await con.execute(ESQUEMA)
     await sql("DELETE FROM sessoes WHERE expira < now()")
+    leitura = asyncio.create_task(conferir_leitura())
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
     finally:
-        for t in tarefas:
+        for t in [*tarefas, leitura]:
             t.cancel()
         await pool.close()
 
@@ -966,6 +1205,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
+    Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
     Route("/api/resumo", api_resumo), Route("/api/devolucoes.xlsx", api_excel),
     Mount("/static", StaticFiles(directory=BASE / "static")),

@@ -258,6 +258,25 @@ def normaliza_ml(c: dict, retorno: dict | None, detalhe: dict | None, pedido: di
     }
 
 
+def percurso_shopee(t: dict) -> dict:
+    """Postagem, previsão e último movimento da volta."""
+    ev = [(e["update_time"], (e.get("tracking_description") or "").strip()) for e in t.get("tracking_info") or [] if e.get("update_time")]
+    ev = sorted((e for e in ev if not e[1].startswith("Aguardando postagem")), reverse=True)
+    situacao, em = t.get("reverse_logistics_status") or "", t.get("reverse_logistics_update_time")
+    postou = situacao in ("LOGISTICS_PICKUP_DONE", "LOGISTICS_DELIVERY_DONE") or bool(ev)
+    return {"postada_em": ts(ev[-1][0] if ev else em) if postou else None, "previsao": ts(t.get("estimated_delivery_date_max")),
+            "entregue_em": ts(em or (ev and ev[0][0])) if situacao == "LOGISTICS_DELIVERY_DONE" else None,
+            "movimento_em": ts(ev[0][0]) if ev else None, "movimento": ev[0][1][:300] if ev else ""}
+
+
+def percurso_ml(historia: dict, prazo: dict) -> dict:
+    datas = historia.get("date_history") or {}
+    dia = ts((prazo.get("estimated_delivery_time") or {}).get("date"))
+    # a previsão vem como a meia-noite do dia: vale até o fim dele
+    return {"postada_em": ts(datas.get("date_shipped")), "previsao": dia + datetime.timedelta(hours=23, minutes=59) if dia else None,
+            "entregue_em": ts(datas.get("date_delivered")), "movimento_em": None, "movimento": ""}
+
+
 async def talvez(coro):
     """Dado complementar: se falhar, segue sem ele."""
     try:
@@ -311,7 +330,7 @@ SITUACAO_NOTA = {"1": "Pendente", "2": "Emitida", "3": "Cancelada", "4": "Aguard
                  "7": "Autorizada", "8": "Registrada", "9": "Aguardando a Sefaz", "10": "Denegada"}
 
 
-async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date) -> list[dict]:
+async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date, conhecidas=()) -> list[dict]:
     """Notas de devolução de venda do período. Janelas longas dão timeout no Olist: usar até 10 dias."""
     achadas, pular = [], 0
     while True:
@@ -319,7 +338,7 @@ async def notas_de_devolucao(inicio: datetime.date, fim: datetime.date) -> list[
         itens = r.get("itens") or []
         achadas += [{"id": n["id"], "numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""),
                      "emitida_em": n.get("dataEmissao") or None, "valor": n.get("valor") or 0}
-                    for n in itens if (n.get("origem") or {}).get("tipo") == "devolucao"]
+                    for n in itens if (n.get("origem") or {}).get("tipo") == "devolucao" or n["id"] in conhecidas]
         pular += 40
         if len(itens) < 40:
             return achadas
@@ -337,13 +356,23 @@ async def venda_da_devolucao(id_nota: int) -> tuple[str, str]:
     return chave[0], str((venda.get("ecommerce") or {}).get("numeroPedidoEcommerce") or "")
 
 
+async def pedido_da_chave(chave: str) -> str:
+    """Pedido da venda cuja chave de NF-e está impressa na etiqueta."""
+    r = await olist_get("/notas", {"tipo": "S", "numero": int(chave[25:34]), "limit": 5})
+    venda = next((n for n in r.get("itens") or [] if n.get("chaveAcesso") == chave), {})
+    return str((venda.get("ecommerce") or {}).get("numeroPedidoEcommerce") or "")
+
+
 async def rascunho_devolucao(id_venda: int, faltando: list[dict]) -> dict:
-    """Monta a nota de devolução a partir da nota de venda. Não cria nada no Olist e não devolve dados do comprador."""
-    v = await olist_get(f"/notas/{id_venda}")
+    """Nota de devolução montada para conferência. Não cria nada no Olist e não devolve dados do comprador."""
+    return montar_devolucao(await olist_get(f"/notas/{id_venda}"), faltando)
+
+
+def montar_devolucao(v: dict, faltando: list[dict]) -> dict:
     falta = {}
     for f in faltando:
         falta[f["codigo"], f["nome"]] = falta.get((f["codigo"], f["nome"]), 0) + f["quantidade"]
-    itens, avisos = [], []
+    itens, avisos, impede = [], [], []
     for i in v.get("itens") or []:
         chave = (i.get("codigo") or "", i.get("descricao") or "")
         vendida = float(i.get("quantidade") or 0)
@@ -356,12 +385,14 @@ async def rascunho_devolucao(id_venda: int, faltando: list[dict]) -> dict:
         itens.append({"codigo": chave[0], "nome": chave[1], "ncm": i.get("ncm") or "", "quantidade": vendida - tirar,
                       "valor_unitario": float(i.get("valorUnitario") or 0), "total": round((vendida - tirar) * float(i.get("valorUnitario") or 0), 2),
                       "cfop": {"6": "2202", "5": "1202"}.get(cfop[:1], "")})
-        if cfop[:1] == "5":
+        if not itens[-1]["cfop"]:
+            impede.append(f"A venda saiu com CFOP {cfop or 'vazio'}. Faça esta nota pelo Olist.")
+        elif cfop[:1] == "5":
             avisos.append("Venda dentro de Santa Catarina: o CFOP seria 1202. Confirme com o contador, porque não achei nota de devolução desse tipo já emitida.")
         elif cfop not in ("6108", "6102"):
             avisos.append(f"A venda saiu com CFOP {cfop or 'vazio'}, fora do padrão. Confirme com o contador.")
     if any(n > 0 for n in falta.values()):
-        avisos.append("Uma peça marcada como faltando não foi encontrada na nota de venda. Confira as quantidades.")
+        impede.append("Uma peça marcada como faltando não foi encontrada na nota de venda. Confira as quantidades.")
     produtos = round(sum(i["total"] for i in itens), 2)
     vendidos = float(v.get("valorProdutos") or 0)
     desconto = round(float(v.get("valorDesconto") or 0) * (produtos / vendidos if vendidos else 0), 2)
@@ -370,7 +401,112 @@ async def rascunho_devolucao(id_venda: int, faltando: list[dict]) -> dict:
     if float(v.get("valorFrete") or 0) or float(v.get("valorOutras") or 0):
         avisos.append("A venda cobrou frete ou outras despesas, que não entram aqui. Confirme com o contador.")
     if str(v.get("situacao")) not in ("6", "7"):
-        avisos.append("A nota de venda não está autorizada, então não dá para referenciar.")
+        impede.append("A nota de venda não está autorizada, então não dá para referenciar.")
+    if not itens:
+        impede.append("Nenhuma peça da nota de venda voltou.")
     return {"natureza": NATUREZA_DEVOLUCAO, "finalidade": "Devolução de mercadoria (4)", "frete": "Sem frete",
             "venda": {"numero": str(v.get("numero") or ""), "data": v.get("dataEmissao"), "chave": v.get("chaveAcesso") or ""},
-            "itens": itens, "produtos": produtos, "desconto": desconto, "total": round(produtos - desconto, 2), "avisos": list(dict.fromkeys(avisos))}
+            "itens": itens, "produtos": produtos, "desconto": desconto, "total": round(produtos - desconto, 2), "avisos": list(dict.fromkeys(avisos)), "impede": list(dict.fromkeys(impede))}
+
+
+# A API v3 do Olist transmite nota, mas não cria nota de devolução. Só a criação passa pela v2, que tem chave própria.
+ID_NATUREZA_DEVOLUCAO = int(os.environ.get("ID_NATUREZA_DEVOLUCAO", "761032311"))
+OLIST_V2_URL = os.environ.get("OLIST_V2_URL", "https://api.tiny.com.br/api2").rstrip("/")
+OLIST_V2_TOKEN = os.environ.get("OLIST_API_V2_TOKEN", "").strip().strip("\"'")
+
+
+class SemResposta(CanalErro):
+    """O pedido de criação saiu e não houve resposta clara: a nota pode ou não existir."""
+
+
+def dados_da_nota(v: dict, r: dict) -> dict:
+    """Nota no formato da API v2: mesmo cliente, itens e preços da venda, que vai referenciada."""
+    cli = v.get("cliente") or {}
+    end = cli.get("endereco") or {}
+    if not isinstance(end, dict):
+        end = {}
+    por_codigo = {(i.get("codigo") or "", i.get("descricao") or ""): i for i in v.get("itens") or []}
+    itens = []
+    for i in r["itens"]:
+        o = por_codigo[i["codigo"], i["nome"]]
+        itens.append({"item": {k: x for k, x in {
+            "id_produto": o.get("idProduto"), "codigo": i["codigo"], "descricao": i["nome"], "unidade": o.get("unidade") or "UN", "ncm": i["ncm"],
+            "quantidade": f"{i['quantidade']:g}", "valor_unitario": str(i["valor_unitario"]), "tipo": "P"}.items() if x}})
+    data = "/".join(reversed((r["venda"]["data"] or "").split("-")))
+    return {"nota_fiscal": {
+        "tipo": "E", "finalidade": 4, "id_natureza_operacao": ID_NATUREZA_DEVOLUCAO, "natureza_operacao": NATUREZA_DEVOLUCAO[:50],
+        "refNFe": r["venda"]["chave"], "obs": f"Ref. NF-e {r['venda']['numero']} de {data}, chave {r['venda']['chave']}",
+        "cliente": {k: x for k, x in {
+            "codigo": cli.get("codigo"), "nome": cli.get("nome"), "tipo_pessoa": cli.get("tipoPessoa"), "cpf_cnpj": cli.get("cpfCnpj"),
+            "ie": cli.get("inscricaoEstadual"), "endereco": end.get("endereco"), "numero": end.get("numero"), "complemento": end.get("complemento"),
+            "bairro": end.get("bairro"), "cep": end.get("cep"), "cidade": end.get("municipio"), "uf": end.get("uf"), "atualizar_cliente": "N"}.items() if x},
+        "itens": itens, "frete_por_conta": "R", "valor_frete": "0.00", "valor_desconto": f"{r['desconto']:.2f}"}}
+
+
+async def criar_devolucao(v: dict, r: dict) -> int:
+    """Cria a nota pendente no Olist e devolve o id. Nunca repete sozinha, para não duplicar."""
+    try:
+        async with httpx.AsyncClient(timeout=60) as http:
+            resp = await http.post(f"{OLIST_V2_URL}/nota.fiscal.incluir.php", data={
+                "token": OLIST_V2_TOKEN, "formato": "json", "nota": json.dumps(dados_da_nota(v, r), ensure_ascii=False)})
+        ret = resp.json()["retorno"]
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        raise CanalErro("sem conexão com o Olist") from None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        raise SemResposta("sem resposta clara") from None
+    regs = ret.get("registros") or []
+    regs = [(x.get("registro") or x) for x in (regs if isinstance(regs, list) else [regs])]
+    reg = regs[0] if regs else {}
+    if ret.get("status") == "OK" and reg.get("id"):
+        return int(reg["id"])
+    if ret.get("status") == "Erro":
+        erros = [str(e.get("erro") if isinstance(e, dict) else e) for x in (ret, reg) for e in x.get("erros") or []]
+        raise CanalErro("; ".join(dict.fromkeys(erros))[:300] or f"erro {ret.get('codigo_erro')}")
+    raise SemResposta("sem resposta clara")
+
+
+def diferencas(n: dict, v: dict, r: dict) -> list[str]:
+    """Compara a nota criada com a que foi conferida na tela. Qualquer diferença impede a transmissão."""
+    def digitos(x):
+        return re.sub(r"\D", "", str(((x.get("cliente") or {}).get("cpfCnpj")) or ""))
+
+    def pecas(itens, cfop):
+        return sorted((i.get("codigo") or "", round(float(i.get("quantidade") or 0), 3), round(float(i.get(cfop) or 0), 2), str(i.get("cfop") or "")) for i in itens)
+    testes = [("tipo", str(n.get("tipo")) == "E"), ("finalidade", str(n.get("finalidade")) == "4"),
+              ("natureza", str(n.get("idNaturezaOperacao")) == str(ID_NATUREZA_DEVOLUCAO)), ("cliente", bool(digitos(n)) and digitos(n) == digitos(v)),
+              ("itens, preços ou CFOP", pecas(n.get("itens") or [], "valorUnitario") == pecas(r["itens"], "valor_unitario")),
+              ("valor total", abs(float(n.get("valor") or 0) - r["total"]) < 0.011), ("chave da venda", r["venda"]["chave"] in (n.get("observacoes") or ""))]
+    return [nome for nome, certo in testes if not certo]
+
+
+async def achar_devolucao(chave: str, total: float) -> dict | None:
+    """Nota de entrada recente que já referencia esta venda, feita pelo app ou direto no Olist."""
+    hoje = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date()
+    pular = 0
+    while True:
+        r = await olist_get("/notas", {"tipo": "E", "dataInicial": (hoje - datetime.timedelta(days=3)).isoformat(), "dataFinal": hoje.isoformat(), "limit": 40, "offset": pular}, (3, 10))
+        itens = r.get("itens") or []
+        for x in itens:
+            if str(x.get("situacao")) != "3" and abs(float(x.get("valor") or 0) - total) < 0.011:
+                n = await olist_get(f"/notas/{x['id']}", None, (3, 10))
+                if chave in (n.get("observacoes") or ""):
+                    return n
+        pular += 40
+        if len(itens) < 40:
+            return None
+
+
+async def transmitir(id_nota: int) -> dict:
+    """Envia a nota à Sefaz e devolve como ela ficou no Olist."""
+    d = await olist.ferramenta("chamar_api_tiny", {"metodo": "POST", "caminho": f"/notas/{id_nota}/emitir", "corpo": {"enviarEmail": False}})
+    recusa = ""
+    if d.get("erro"):
+        det = d.get("detalhe") or d.get("status")
+        recusa = "; ".join([str(det["mensagem"]), *(str(x.get("mensagem") or x) for x in det.get("detalhes") or [] if x)])[:300] \
+            if isinstance(det, dict) and det.get("mensagem") else str(det)[:300]
+    for espera in (2, 4, 6):
+        await asyncio.sleep(espera)
+        n = await olist_get(f"/notas/{id_nota}", None, (3, 10))
+        if str(n.get("situacao")) not in ("1", "4", "9") or recusa:
+            break
+    return {"numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""), "recusa": recusa}
