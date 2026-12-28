@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS devolucoes (
   criada_em timestamptz, canal_em timestamptz, itens jsonb NOT NULL DEFAULT '[]',
   fotos_comprador jsonb NOT NULL DEFAULT '[]', nota jsonb, manual boolean NOT NULL DEFAULT false,
   sincronizada_em timestamptz NOT NULL DEFAULT now(), UNIQUE (canal, chave));
+ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS completa boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS devolucoes_codigos ON devolucoes USING gin (codigos);
 CREATE INDEX IF NOT EXISTS devolucoes_pedido ON devolucoes (pedido);
 CREATE TABLE IF NOT EXISTS conferencias (
@@ -114,15 +115,15 @@ CAMPOS = ["canal", "chave", "pedido", "codigos", "rastreio", "grupo_motivo", "mo
           "etapa", "valor", "prazo", "afeta_reputacao", "criada_em", "canal_em", "itens", "fotos_comprador"]
 
 
-async def gravar(d: dict) -> int:
+async def gravar(d: dict, completa: bool = True) -> int:
     v = [Jsonb(d[c]) if c in ("itens", "fotos_comprador") else d[c] for c in CAMPOS]
     # uma leitura parcial não pode apagar códigos nem itens que já tínhamos
     conjunto = ", ".join(f"{c}=EXCLUDED.{c}" for c in CAMPOS if c not in ("canal", "chave", "codigos", "itens"))
     r = await sql(
-        f"INSERT INTO devolucoes ({', '.join(CAMPOS)}) VALUES ({', '.join(['%s'] * len(CAMPOS))}) "
-        f"ON CONFLICT (canal, chave) DO UPDATE SET {conjunto}, sincronizada_em=now(), "
+        f"INSERT INTO devolucoes ({', '.join(CAMPOS)}, completa) VALUES ({', '.join(['%s'] * (len(CAMPOS) + 1))}) "
+        f"ON CONFLICT (canal, chave) DO UPDATE SET {conjunto}, completa=EXCLUDED.completa, sincronizada_em=now(), "
         "codigos=ARRAY(SELECT DISTINCT unnest(devolucoes.codigos || EXCLUDED.codigos)), "
-        "itens=CASE WHEN EXCLUDED.itens='[]'::jsonb THEN devolucoes.itens ELSE EXCLUDED.itens END RETURNING id", v, um=True)
+        "itens=CASE WHEN EXCLUDED.itens='[]'::jsonb THEN devolucoes.itens ELSE EXCLUDED.itens END RETURNING id", [*v, completa], um=True)
     return r["id"]
 
 
@@ -155,9 +156,17 @@ async def sincronizar_shopee() -> int:
     return n
 
 
+async def complemento(caminho: str) -> tuple[dict | None, bool]:
+    """Dado extra do Mercado Livre. O segundo valor diz se dá para confiar: falha passageira faz ler de novo no próximo ciclo."""
+    try:
+        return await canais.ml_get(caminho), True
+    except CanalErro as e:
+        return None, str(e) in ("erro 400", "erro 403", "erro 404")
+
+
 async def sincronizar_ml() -> int:
     corte = datetime.datetime.now(UTC) - datetime.timedelta(days=DIAS_HISTORICO)
-    vistos = {r["chave"]: r for r in await sql("SELECT chave, canal_em, etapa FROM devolucoes WHERE canal='Mercado Livre'")}
+    vistos = {r["chave"]: r for r in await sql("SELECT chave, canal_em, etapa, completa FROM devolucoes WHERE canal='Mercado Livre'")}
     n = 0
     for situacao in ("opened", "closed"):
         for pagina in range(20):
@@ -169,7 +178,7 @@ async def sincronizar_ml() -> int:
                     continue
                 antes = vistos.get(str(c["id"]))
                 # entregue, encerrada e sem mudança desde a última leitura: nada a buscar
-                if antes and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder"):
+                if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder"):
                     continue
                 base = f"/post-purchase/v1/claims/{c['id']}"
                 try:
@@ -182,12 +191,12 @@ async def sincronizar_ml() -> int:
                 num = c.get("resource_id") if c.get("resource") == "order" else None
                 if not num:
                     num = next((o.get("order_id") for o in (retorno or {}).get("orders") or []), None)
-                pedido = await canais.talvez(canais.ml_get(f"/orders/{num}")) if num else None
-                if pedido is None and antes:
+                pedido, ok1 = await complemento(f"/orders/{num}") if num else (None, True)
+                if not ok1 and antes:
                     continue
-                detalhe = await canais.talvez(canais.ml_get(base + "/detail"))
-                reputacao = await canais.talvez(canais.ml_get(base + "/affects-reputation"))
-                await gravar(canais.normaliza_ml(c, retorno, detalhe, pedido, reputacao))
+                detalhe, ok2 = await complemento(base + "/detail")
+                reputacao, ok3 = await complemento(base + "/affects-reputation")
+                await gravar(canais.normaliza_ml(c, retorno, detalhe, pedido, reputacao), completa=ok1 and ok2 and ok3)
                 n += 1
             if len(dados) < 50 or canais.ts(dados[-1]["last_updated"]) < corte:
                 break
@@ -208,10 +217,10 @@ async def ciclo(cliente: canais.ClienteMCP, funcao):
                 n = await funcao()
                 await sql("INSERT INTO sincronizacao (canal, ultimo_ok, erro) VALUES (%s, now(), NULL) "
                           "ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now(), erro=NULL, em=now()", (cliente.nome,))
-                etapas = await sql("SELECT etapa, count(*) AS n, count(*) FILTER (WHERE prazo > now()) AS no_prazo "
+                etapas = await sql("SELECT etapa, count(*) AS n, count(*) FILTER (WHERE prazo > now()) AS no_prazo, count(*) FILTER (WHERE NOT completa) AS parciais "
                                    "FROM devolucoes WHERE canal=%s GROUP BY 1 ORDER BY 1", (cliente.nome,))
                 log(f"sincronizou {cliente.nome}: {n} em {time.time() - t0:.0f}s",
-                    ", ".join(f"{e['etapa']}={e['n']} ({e['no_prazo']} no prazo)" for e in etapas))
+                    ", ".join(f"{e['etapa']}={e['n']} ({e['no_prazo']} no prazo, {e['parciais']} parciais)" for e in etapas))
             except Exception as e:  # noqa: BLE001
                 msg = str(e) if isinstance(e, CanalErro) else f"erro interno ({type(e).__name__})"
                 log(f"falha {cliente.nome}: {type(e).__name__}: {str(e)[:300]}")
@@ -350,6 +359,7 @@ VENCIDA = "(d.prazo < now() OR (d.prazo IS NULL AND d.etapa='chegou' AND d.canal
 FILTROS = {
     "conferir": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
     "responder": "c.devolucao_id IS NULL AND d.etapa='responder' AND d.prazo > now()",
+    "analise": "c.devolucao_id IS NULL AND d.etapa='analise'",
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
     "vencidas": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)",
     "conferidas": "c.devolucao_id IS NOT NULL",

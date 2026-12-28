@@ -42,7 +42,7 @@ const fHora = new Intl.DateTimeFormat('pt-BR', { timeZone: TZ, day: '2-digit', m
 const data = v => v ? fData.format(new Date(v)) : '';
 const hora = v => v ? fHora.format(new Date(v)).replace(',', ' às') : '';
 const reais = v => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-const ETAPA = { caminho: 'A caminho', chegou: 'Entregue na Pliar', responder: 'Responder no canal', armazem: 'Vai para o armazém do canal', sem_retorno: 'Produto não volta' };
+const ETAPA = { caminho: 'A caminho', chegou: 'Entregue na Pliar', responder: 'Responder no canal', analise: 'Em análise pelo canal', armazem: 'Vai para o armazém do canal', sem_retorno: 'Produto não volta' };
 const ESTADO = { perfeito: 'Perfeito', errado: 'Produto errado', incompleto: 'Incompleto', avariado: 'Avariado', trocado: 'Usado ou trocado', vazio: 'Pacote vazio' };
 
 function prazoEtq(d) {
@@ -90,8 +90,8 @@ function cartao(d) {
     d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
     h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
 }
-const ABAS = [['conferir', 'Para conferir'], ['responder', 'Responder no canal'], ['caminho', 'A caminho'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido']];
-const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.' };
+const ABAS = [['conferir', 'Para conferir'], ['responder', 'Responder no canal'], ['caminho', 'A caminho'], ['analise', 'Em análise pelo canal'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido']];
+const VAZIO = { conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', analise: 'Nenhum caso em análise pelo canal.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.' };
 
 async function telaReceber() {
   const vez = ++estado.vez;

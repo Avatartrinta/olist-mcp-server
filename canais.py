@@ -122,11 +122,20 @@ async def shopee_get(caminho: str, params: dict) -> dict:
     return d.get("response") or {}
 
 
+PAUSA_ML = float(os.environ.get("PAUSA_ML", "0.2"))
+ESPERAS_ML = (4, 12, 30, None) if PAUSA_ML else (0.1, None)
+
+
 async def ml_get(caminho: str, params: dict | None = None) -> dict | list:
-    d = await ml.ferramenta("chamar_api_ml", {"metodo": "GET", "caminho": caminho, "params": params or {}})
-    if isinstance(d, dict) and d.get("erro"):
-        raise CanalErro(f"erro {d['erro']}")
-    return d
+    for espera in ESPERAS_ML:
+        await asyncio.sleep(PAUSA_ML)  # a primeira leitura faz centenas de consultas seguidas
+        d = await ml.ferramenta("chamar_api_ml", {"metodo": "GET", "caminho": caminho, "params": params or {}})
+        if not (isinstance(d, dict) and d.get("erro")):
+            return d
+        if d["erro"] != 429 or espera is None:
+            break
+        await asyncio.sleep(espera)
+    raise CanalErro(f"erro {d['erro']}")
 
 
 async def olist_get(caminho: str, params: dict | None = None) -> dict:
@@ -170,7 +179,10 @@ def normaliza_shopee(x: dict, entregue: bool = False) -> dict:
     # return_solution 1 = só reembolso, o produto não volta
     volta = bool(x.get("needs_logistics")) and x.get("return_solution") != 1
     prazo = ts(x.get("return_seller_due_date"))
-    if situacao == "REQUESTED":
+    if situacao == "REQUESTED" and grupo == "nao_recebido":
+        # quem decide é a Shopee: a tela não tem resposta do vendedor, e o due_date não é prazo da PLIAR
+        etapa, prazo = "analise", None
+    elif situacao == "REQUESTED":
         etapa, prazo = "responder", ts(x.get("due_date"))
     elif situacao == "CANCELLED" or not volta:
         etapa, prazo = "sem_retorno", None
