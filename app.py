@@ -163,6 +163,9 @@ CREATE TABLE IF NOT EXISTS perdidas (
 CREATE TABLE IF NOT EXISTS eventos (
   id bigserial PRIMARY KEY, devolucao_id int REFERENCES devolucoes(id), usuario_id int REFERENCES usuarios(id),
   acao text NOT NULL, detalhe jsonb, em timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS entradas (
+  devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), nota_id bigint NOT NULL UNIQUE, usuario_id int REFERENCES usuarios(id),
+  estado text NOT NULL, detalhe text NOT NULL DEFAULT '', em timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS insucessos (
   pedido text PRIMARY KEY, rastreio text NOT NULL DEFAULT '', lido_em timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS insucessos_rastreio ON insucessos (rastreio);
@@ -896,9 +899,15 @@ AGIR_ATE = (f"least(CASE WHEN c.devolucao_id IS NULL AND d.confirmada_em IS NULL
             f"CASE WHEN r.devolucao_id IS NULL AND d.compensar_ate > now() THEN d.compensar_ate END, "
             f"CASE WHEN {CONTESTAR} THEN d.prazo END, {DIA_LIMITE.format(REGISTRAR_ATE)})")
 FIM_DO_DIA = DIA_LIMITE.format(HOJE)
+# Nicolas, 29/12/2026: entra no estoque só o produto perfeito, com a nota autorizada, sem erro e sem contestação. Fora disso, não pode entrar.
+# Vale para o que foi conferido depois da decisão e para a nota que o app criou: a do botão "devolver" do Olist já dá entrada sozinha.
+ESTOQUE_ABERTO = ("coalesce(c.estado = 'perfeito' AND c.destino = 'venda' AND c.recebida_em >= timestamptz '2026-12-29 13:50-03' "
+                  "AND (en.devolucao_id IS NULL OR en.estado NOT IN ('lancada', 'mao')) AND nd.situacao IN ('6', '7') "
+                  "AND EXISTS (SELECT 1 FROM emissoes e WHERE e.devolucao_id=d.id AND e.nota_id IS NOT NULL), false)")
+SEM_IMPEDIMENTO = "(d.causa IN ('desistiu', 'anuncio') AND c.faltando = '[]' AND coalesce(r.contestacao, 'nao') = 'nao')"
 # Em que ponto a devolução está. É sempre calculado dos fatos: ela só encerra com produto, nota e dinheiro resolvidos.
 NOTA_FALTA = "(d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5')))"
-FASE = (f"CASE WHEN c.devolucao_id IS NOT NULL THEN CASE WHEN {REGISTRAR_ATE} IS NOT NULL THEN 'conferir' WHEN c.estado <> 'vazio' AND {NOTA_FALTA} THEN 'nota' "
+FASE = (f"CASE WHEN c.devolucao_id IS NOT NULL THEN CASE WHEN {REGISTRAR_ATE} IS NOT NULL THEN 'conferir' WHEN c.estado <> 'vazio' AND {NOTA_FALTA} OR {ESTOQUE_ABERTO} THEN 'nota' "
         "WHEN r.devolucao_id IS NULL OR r.contestacao = 'aberta' OR d.pago_por = 'confirmar' THEN 'dinheiro' ELSE 'encerrado' END "
         "WHEN d.etapa IN ('responder', 'analise') THEN 'aberto' WHEN d.etapa = 'caminho' THEN 'caminho' "
         f"WHEN d.etapa = 'chegou' AND d.confirmada_em IS NULL THEN 'conferir' WHEN d.etapa = 'chegou' AND {NOTA_FALTA} THEN 'nota' "
@@ -932,6 +941,7 @@ FILTROS = {
     "conferidas": "c.devolucao_id IS NOT NULL",
     # o prazo da Shopee corre mesmo com o pacote na estrada: vencido, ela aceita a devolução e não admite contestação
     "sem_chegar": "c.devolucao_id IS NULL AND d.etapa='caminho' AND d.prazo BETWEEN now() AND now() + interval '3 days'",
+    "estoque": f"{ESTOQUE_ABERTO} AND (NOT {SEM_IMPEDIMENTO} OR en.devolucao_id IS NOT NULL)",
     **{f"fase_{x}": f"({FASE}) = '{x}'" for x in FASES},
     "todas": "true",
 }
@@ -940,7 +950,7 @@ JUNCAO = "FROM devolucoes d LEFT JOIN conferencias c ON c.devolucao_id=d.id LEFT
 NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em, n.valor FROM notas_devolucao n WHERE n.situacao <> '3' AND "
                   "((n.pedido <> '' AND (n.pedido = d.pedido OR n.pedido = ANY(d.codigos))) OR (n.venda_chave <> '' AND n.venda_chave = d.nota->>'chave')) "
                   "ORDER BY n.id DESC LIMIT 1) nd ON true")
-JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id {NOTA_DEVOLUCAO}"
+JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id LEFT JOIN entradas en ON en.devolucao_id=d.id {NOTA_DEVOLUCAO}"
 ORDEM = {"sem_chegar": "d.prazo", "fase_encerrado": "d.criada_em DESC", "conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
          "contestando": "r.alterado_em", "erros": "coalesce(c.recebida_em, d.criada_em) DESC", "vencidas": "d.prazo DESC NULLS LAST", "vence_hoje": AGIR_ATE, "vence_3": AGIR_ATE, "vence_7": AGIR_ATE, "chegaram_hoje": "c.recebida_em DESC", "problema_mes": "c.recebida_em DESC", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
@@ -1416,8 +1426,11 @@ async def api_detalhe(req: Request):
     registro = await registro_onsite(d) if d["canal"] == ONSITE else None
     em = await sql("SELECT estado, detalhe FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
     custo = custo_do_erro({**d, "destino": (c or {}).get("destino"), "recuperado": (res or {}).get("recuperado")}, await ler_custos()) if CULPA_DE.get(d["causa"]) == "pliar" else None
-    fase = await sql(f"SELECT {FASE} AS fase {JUNCAO_TUDO} WHERE d.id=%s", (d["id"],), um=True)
-    return saida({"fase": fase["fase"], "custo_erro": custo, "emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
+    fase = await sql(f"SELECT {FASE} AS fase, {ESTOQUE_ABERTO} AS estoque_aberto, en.estado, en.detalhe, en.em {JUNCAO_TUDO} WHERE d.id=%s", (d["id"],), um=True)
+    impede = impede_estoque(d, c, res)
+    estoque = {k: fase[k] for k in ("estado", "detalhe", "em")} | {
+        "aberto": fase["estoque_aberto"], "impede": impede, "esperando": bool(not await lido_ate(PRIMEIRA_ENTRADA) and await sql("SELECT 1 FROM entradas WHERE estado='lancada' LIMIT 1", um=True))}
+    return saida({"fase": fase["fase"], "estoque": estoque, "custo_erro": custo, "emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
                   "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "culpas": CULPAS, "destinos": DESTINOS,
                                "lacres": LACRES, "embalagens": EMBALAGENS}})
 
@@ -1840,10 +1853,116 @@ async def comparar_impostos() -> None:
     log("fiscal: fim")
 
 
+emitindo: set[asyncio.Task] = set()
+
+
+def ate_o_fim(f):
+    """A nota que começou a ser criada termina, mesmo que o servidor esteja desligando para atualizar."""
+    async def roda(*a):
+        t = asyncio.ensure_future(f(*a))
+        emitindo.add(t)
+        t.add_done_callback(emitindo.discard)
+        return await asyncio.shield(t)
+    return roda
+
+
+PRIMEIRA_ENTRADA = "entrada no estoque conferida"
+
+
+def impede_estoque(d: dict, c: dict | None, r: dict | None) -> str:
+    """Por que o produto não entra sozinho no estoque; vazio quando pode entrar."""
+    if not c:
+        return "Falta conferir o pacote."
+    if c["estado"] != "perfeito":
+        return f"O produto foi marcado como {ESTADOS[c['estado']].lower()}."
+    if c["destino"] != "venda":
+        return f"O destino marcado não é a venda: {DESTINOS[c['destino']].lower()}."
+    if any(f.get("quantidade") for f in c["faltando"] or []):
+        return "Há peças marcadas como faltando."
+    if r and r["contestacao"] != "nao":
+        return "Há uma contestação nesta devolução."
+    if d["causa"] not in ("desistiu", "anuncio"):
+        return f"A causa marcada pede que alguém confira: {CAUSAS.get(d['causa'], 'sem causa').lower()}."
+    return ""
+
+
+@ate_o_fim
+async def dar_entrada(d: dict, nota_id: int) -> str:
+    """Uma entrada por nota, registrada antes da chamada. Sem resposta clara fica incerta e o app não repete."""
+    v, n = await canais.olist_get(f"/notas/{d['nota']['id']}", None, (3, 10)), await canais.olist_get(f"/notas/{nota_id}", None, (3, 10))
+    if str(n.get("situacao")) not in ("6", "7"):
+        return "nota ainda não autorizada"
+    fora = [x for x in canais.diferencas(n, v, canais.montar_devolucao(v, [])) if x in ("itens, preços ou CFOP", "tipo", "finalidade")]
+    itens = n.get("itens") or []
+    um = itens[0] if len(itens) == 1 else {}
+    antes = await canais.saldo_geral(um.get("idProduto"))
+    estado, detalhe = "andamento", ""
+    if fora:
+        estado, detalhe = "erro", f"A nota ficou diferente da venda em {', '.join(fora)}. Confira as quantidades e lance no Olist."
+    if not await sql("INSERT INTO entradas (devolucao_id, nota_id, estado, detalhe) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING nota_id", (d["id"], nota_id, estado, detalhe), um=True):
+        return "já registrada"
+    if not fora:
+        try:
+            recusa = await canais.lancar_estoque(nota_id)
+            estado, detalhe = ("erro", f"O Olist recusou a entrada: {recusa}") if recusa else ("lancada", "")
+            depois = await canais.saldo_geral(um.get("idProduto")) if estado == "lancada" and antes is not None else None
+            if depois is not None:
+                detalhe = f"{um.get('codigo')}: saldo do depósito Geral foi de {antes:g} para {depois:g}."
+        except canais.SemResposta:
+            estado, detalhe = "incerta", "O Olist não respondeu e a entrada pode ter sido feita. Confira o estoque da nota no Olist."
+        except CanalErro:  # limite de consultas: o Olist nem recebeu o pedido
+            await sql("DELETE FROM entradas WHERE nota_id=%s", (nota_id,))
+            return "limite do Olist, tenta depois"
+        await sql("UPDATE entradas SET estado=%s, detalhe=%s, em=now() WHERE nota_id=%s", (estado, detalhe, nota_id))
+    u = await sql("SELECT id, nome FROM usuarios WHERE admin AND ativo ORDER BY id LIMIT 1", um=True)
+    await evento(d["id"], u, "entrada no estoque pelo app", {"nota": nota_id, "estado": estado, "detalhe": detalhe})
+    return estado
+
+
+async def entrar_no_estoque() -> None:
+    # o servidor caiu no meio: não dá para saber se o Olist lançou
+    await sql("UPDATE entradas SET estado='incerta', detalhe='A entrada parou no meio e pode ter sido feita. Confira o estoque da nota no Olist.' WHERE estado='andamento' AND em < now() - interval '10 minutes'")
+    fila = await sql(f"SELECT d.*, e.nota_id AS nota_dev {JUNCAO_TUDO} JOIN emissoes e ON e.devolucao_id=d.id WHERE {ESTOQUE_ABERTO} AND {SEM_IMPEDIMENTO} AND en.devolucao_id IS NULL AND e.nota_id IS NOT NULL ORDER BY c.recebida_em")
+    for d in fila:
+        # a primeira entrada é conferida por uma pessoa no Olist antes das outras
+        feitas = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE estado='incerta') AS incertas FROM entradas WHERE estado IN ('lancada', 'incerta')", um=True)
+        if feitas["incertas"] or feitas["n"] and not await lido_ate(PRIMEIRA_ENTRADA):
+            log(f"estoque: {len(fila)} esperando a conferência de uma entrada anterior")
+            return
+        nota_id = d.pop("nota_dev")
+        try:
+            log(f"estoque: devolução {d['id']}, nota {nota_id}:", await dar_entrada(d, nota_id))
+        except CanalErro as e:
+            log(f"estoque: devolução {d['id']} fica para depois:", e)
+
+
+async def api_estoque(req: Request):
+    """Conferência da primeira entrada (administrador) e devoluções em que alguém resolveu o estoque direto no Olist."""
+    u = await usuario(req)
+    b = await corpo(req)
+    if b.get("primeira"):
+        if not u["admin"]:
+            raise Recusa("Só o administrador libera as próximas entradas.", 403)
+        if not await sql("SELECT 1 FROM entradas WHERE estado='lancada' LIMIT 1", um=True):
+            raise Recusa("Ainda não houve nenhuma entrada.")
+        await marcar_lido(PRIMEIRA_ENTRADA, datetime.datetime.now(UTC))
+        return saida({"ok": True})
+    d = await sql("SELECT e.nota_id, d.id FROM devolucoes d JOIN emissoes e ON e.devolucao_id=d.id WHERE d.id=%s AND e.nota_id IS NOT NULL", (int(b.get("id") or 0),), um=True)
+    if not d:
+        raise Recusa("Esta devolução não tem nota feita pelo app.")
+    feito = await sql("INSERT INTO entradas (devolucao_id, nota_id, usuario_id, estado) VALUES (%s, %s, %s, 'mao') ON CONFLICT (devolucao_id) DO UPDATE "
+                      "SET estado='mao', usuario_id=EXCLUDED.usuario_id, em=now() WHERE entradas.estado IN ('erro', 'incerta') RETURNING nota_id", (d["id"], d["nota_id"], u["id"]), um=True)
+    if not feito:
+        raise Recusa("O estoque desta devolução já está resolvido.", 409)
+    await evento(d["id"], u, "estoque resolvido no Olist", {"nota": d["nota_id"]})
+    return saida({"ok": True})
+
+
 async def ciclo_preparo() -> None:
     await asyncio.sleep(ESPERA_PREPARO)  # depois da primeira leitura dos canais e das notas já emitidas
     for vez in itertools.count():
         try:
+            await entrar_no_estoque()
             await preparar_notas()
             await emitir_lote()
             if vez == 0:
@@ -1900,19 +2019,6 @@ async def api_transmitir(req: Request):
 
 # Nicolas, 29/12/2026: não autorizar na Sefaz. A nota fica pendente no Olist para ele conferir e transmitir por lá.
 TRANSMITIR = os.environ.get("TRANSMITIR_NOTAS") == "1"
-
-
-emitindo: set[asyncio.Task] = set()
-
-
-def ate_o_fim(f):
-    """A nota que começou a ser criada termina, mesmo que o servidor esteja desligando para atualizar."""
-    async def roda(*a):
-        t = asyncio.ensure_future(f(*a))
-        emitindo.add(t)
-        t.add_done_callback(emitindo.discard)
-        return await asyncio.shield(t)
-    return roda
 
 
 @ate_o_fim
@@ -2496,7 +2602,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/", pagina), Route("/saude", saude),
     Route("/api/entrar", api_entrar, methods=["POST"]), Route("/api/primeiro", api_primeiro, methods=["POST"]),
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
-    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
+    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/estoque", api_estoque, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/devolucoes/{id:int}/chegada", api_chegada, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),

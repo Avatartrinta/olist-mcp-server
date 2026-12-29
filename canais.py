@@ -77,7 +77,7 @@ class ClienteMCP:
                     return d
         raise CanalErro("resposta vazia")
 
-    async def ferramenta(self, nome: str, argumentos: dict) -> dict:
+    async def ferramenta(self, nome: str, argumentos: dict, uma_vez: bool = False) -> dict:
         if not self.configurado:
             raise CanalErro("sem token")
         try:
@@ -90,7 +90,7 @@ class ClienteMCP:
                     if r.status_code in (400, 404) and tentativa == 0:  # sessão expirou no servidor
                         self.iniciado = False
                         continue
-                    if r.status_code in (429, 502, 503) and tentativa < 2:
+                    if r.status_code in (429, 502, 503) and tentativa < 2 and not uma_vez:
                         await asyncio.sleep(3 * (tentativa + 1))
                         continue
                     break
@@ -956,3 +956,26 @@ async def transmitir(id_nota: int) -> dict:
         if str(n.get("situacao")) not in ("1", "4", "9") or recusa:
             break
     return {"numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao") or ""), "recusa": recusa}
+
+
+async def saldo_geral(produto) -> float | None:
+    e = await talvez(olist_get(f"/estoque/{produto}")) if produto else None
+    return next((float(x.get("saldo") or 0) for x in (e or {}).get("depositos") or [] if x.get("nome") == "Geral"), None)
+
+
+async def lancar_estoque(id_nota: int) -> str:
+    """Dá entrada no estoque pela nota. Chama uma vez só: sem resposta clara vira SemResposta, para ninguém lançar em dobro.
+    Devolve '' se lançou, ou o motivo da recusa do Olist."""
+    try:
+        d = await olist.ferramenta("chamar_api_tiny", {"metodo": "POST", "caminho": f"/notas/{id_nota}/lancar-estoque"}, uma_vez=True)
+    except CanalErro as e:
+        raise SemResposta(str(e)) from None
+    if not (isinstance(d, dict) and d.get("erro")):
+        return ""
+    status = d.get("status")
+    if status == 429:
+        raise CanalErro("erro 429")
+    if not isinstance(status, int) or status >= 500 or status == 408:
+        raise SemResposta(f"erro {status}")
+    det = d.get("detalhe")
+    return str(det.get("mensagem") if isinstance(det, dict) and det.get("mensagem") else det or f"erro {status}")[:300]
