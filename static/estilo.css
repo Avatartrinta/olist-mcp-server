@@ -193,3 +193,4 @@ main .abas{margin-bottom:1rem}main h1+.abas{margin-top:.5rem}main .quadros{margi
 .fluxo strong{font:600 1.5rem/1.2 Poppins,sans-serif;color:var(--marca)}.fluxo .suave{font-size:.85rem;overflow-wrap:anywhere}
 .fase{margin:.8rem 0;padding:.8rem 1rem}.fase p{margin:.5rem 0 0}.trilho{list-style:none;display:flex;gap:4px;margin:0;padding:0}.trilho li{flex:1;height:6px;border-radius:3px;background:var(--linha)}.trilho .ja{background:var(--marca)}
 @media(min-width:760px){.fluxo{grid-template-columns:repeat(6,minmax(0,1fr))}}
+.senha-nova:not([hidden]){display:grid;gap:.5rem;margin-top:.5rem}.senha-nova input{min-width:0;width:100%}

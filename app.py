@@ -868,7 +868,13 @@ async def api_equipe(req: Request):
         if d.get("id"):
             if int(d["id"]) == u["id"]:
                 raise Recusa("Você não pode mudar o próprio acesso.")
-            if "admin" in d:
+            if d.get("senha"):
+                _, senha = nome_senha({"nome": "conta", "senha": d["senha"]})
+                x = await sql("UPDATE usuarios SET senha=%s WHERE id=%s RETURNING nome", (cifra(senha), int(d["id"])), um=True)
+                await sql("DELETE FROM sessoes WHERE usuario_id=%s", (int(d["id"]),))
+                falhas.pop(((x or {}).get("nome") or "").lower(), None)
+                log(f"equipe: senha do usuário {int(d['id'])} trocada, por {u['id']}")
+            elif "admin" in d:
                 await sql("UPDATE usuarios SET admin=%s WHERE id=%s", (d["admin"] is True, int(d["id"])))
                 log(f"equipe: usuário {int(d['id'])} administrador={d['admin'] is True}, por {u['id']}")
             else:
@@ -1870,6 +1876,52 @@ def ate_o_fim(f):
     return roda
 
 
+# Nicolas, 29/12/2026 14h08: "pode também autorizar as notas de devolução pendentes no tiny". Vale só para estas 22, do lote daquele dia.
+AUTORIZAR = {"134795", "134806", "134810", "134813", "134822", *(str(n) for n in range(134895, 134912))}
+AUTORIZAR_ATE = datetime.datetime(2026, 12, 30, 15, tzinfo=UTC)
+
+
+@ate_o_fim
+async def autorizar_pendente(x: dict) -> str:
+    """Autoriza uma nota pendente se ela ainda é igual à venda: chave, itens, valores, ICMS e IPI."""
+    n = await canais.olist_get(f"/notas/{x['nota_id']}", None, (3, 10))
+    situacao = str(n.get("situacao"))
+    if situacao not in ("1", "5"):
+        await sql("UPDATE notas_devolucao SET situacao=%s WHERE id=%s", (situacao, x["nota_id"]))
+        if situacao in ("6", "7"):
+            await sql("UPDATE emissoes SET estado='transmitida', detalhe='', em=now() WHERE nota_id=%s", (x["nota_id"],))
+        return f"já estava {canais.SITUACAO_NOTA.get(situacao, situacao)}"
+    v = await canais.olist_get(f"/notas/{x['venda']}", None, (3, 10))
+    fora = canais.diferencas(n, v, canais.montar_devolucao(v, []))
+    fora += [nome for campo, nome in (("baseIcms", "base do ICMS"), ("valorIcms", "ICMS"), ("valorIpi", "IPI")) if abs(float(n.get(campo) or 0) - float(v.get(campo) or 0)) > 0.02]
+    if fora:
+        situacao, recusa = situacao, f"Diferente da venda em {', '.join(fora)}. Não autorizei."
+    else:
+        t = await canais.transmitir(x["nota_id"])
+        situacao, recusa = t["situacao"], t["recusa"]
+        await sql("UPDATE notas_devolucao SET situacao=%s WHERE id=%s", (situacao, x["nota_id"]))
+    certo = situacao in ("6", "7")
+    await sql("UPDATE emissoes SET estado=%s, detalhe=%s, em=now() WHERE nota_id=%s", ("transmitida" if certo else "conferir", "" if certo else f"A nota {x['numero']} não foi autorizada: {recusa or 'sem resposta da Sefaz'}", x["nota_id"]))
+    u = await sql("SELECT id, nome FROM usuarios WHERE admin AND ativo ORDER BY id LIMIT 1", um=True)
+    await evento(x["devolucao_id"], u, "nota autorizada a pedido do Nicolas" if certo else "nota não autorizada", {"numero": x["numero"], "situacao": situacao, "detalhe": recusa})
+    return f"{canais.SITUACAO_NOTA.get(situacao, situacao)} {recusa}"
+
+
+async def autorizar_pedidas() -> None:
+    if datetime.datetime.now(UTC) > AUTORIZAR_ATE:
+        return
+    # quem foi recusada por outro motivo espera uma pessoa; a de Origem é tentada de novo depois de corrigida no Olist
+    fila = await sql("SELECT e.devolucao_id, e.nota_id, n.numero, d.nota->>'id' AS venda FROM emissoes e JOIN notas_devolucao n ON n.id=e.nota_id JOIN devolucoes d ON d.id=e.devolucao_id "
+                     "WHERE n.numero = ANY(%s) AND n.situacao IN ('1', '4', '5', '9') AND (e.detalhe NOT LIKE 'A nota % não foi autorizada:%' OR e.detalhe ~* 'origem|429|sem resposta') ORDER BY n.numero".replace("A nota % não foi autorizada:%", "A nota %% não foi autorizada:%%"), (list(AUTORIZAR),))
+    log(f"autorizar: {len(fila)} notas")
+    for x in fila:
+        try:
+            log(f"autorizar: nota {x['numero']}:", await autorizar_pendente(x))
+        except CanalErro as e:
+            log(f"autorizar: nota {x['numero']} fica para depois:", str(e)[:200])
+        await asyncio.sleep(PAUSA_LOTE)
+
+
 PRIMEIRA_ENTRADA = "entrada no estoque conferida"
 
 
@@ -1966,6 +2018,7 @@ async def ciclo_preparo() -> None:
     await asyncio.sleep(ESPERA_PREPARO)  # depois da primeira leitura dos canais e das notas já emitidas
     for vez in itertools.count():
         try:
+            await autorizar_pedidas()
             await entrar_no_estoque()
             await preparar_notas()
             await emitir_lote()

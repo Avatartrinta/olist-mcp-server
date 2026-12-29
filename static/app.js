@@ -1056,7 +1056,10 @@ async function telaConta() {
     equipe.replaceChildren(h('section', { class: 'cartao' }, h('h2', {}, 'Equipe'), h('table', {}, h('tbody', {}, r.equipe.map(p => {
       const bt = h('button', { class: 'botao', onclick: () => com(bt, 'Salvando', async () => pintar(await api('equipe', { id: p.id, ativo: !p.ativo }))) }, p.ativo ? 'Desativar' : 'Reativar');
       const ad = h('button', { class: 'botao', onclick: () => com(ad, 'Salvando', async () => pintar(await api('equipe', { id: p.id, admin: !p.admin }))) }, p.admin ? 'Tirar de administrador' : 'Tornar administrador');
-      return h('tr', {}, h('td', {}, p.nome), h('td', {}, p.id === r.eu ? 'Administrador (você)' : h('div', { class: 'linha-botoes' }, p.admin && h('span', { class: 'etq boa' }, 'Administrador'), p.ativo && ad, !p.admin && bt)));
+      const ns = h('input', { minlength: 6, maxlength: 100, required: true, autocomplete: 'off', 'aria-label': 'Senha nova de ' + p.nome, placeholder: 'Senha nova' }), sv = h('button', { class: 'botao cheio' }, 'Salvar');
+      const caixa = h('form', { hidden: true, class: 'senha-nova', onsubmit: ev => { ev.preventDefault(); com(sv, 'Salvando', async () => { pintar(await api('equipe', { id: p.id, senha: ns.value })); avisar('Senha trocada. Passe a nova para a pessoa.'); }); } }, ns, sv);
+      const nv = h('button', { class: 'botao', type: 'button', onclick: () => { caixa.hidden = !caixa.hidden; if (!caixa.hidden) ns.focus(); } }, 'Nova senha'); nv.caixa = caixa;
+      return h('tr', {}, h('td', {}, p.nome), h('td', {}, p.id === r.eu ? 'Administrador (você)' : h('div', { class: 'linha-botoes' }, p.admin && h('span', { class: 'etq boa' }, 'Administrador'), p.ativo && ad, p.ativo && nv, !p.admin && bt), nv.caixa));
     }))),
     h('form', { onsubmit: ev => { ev.preventDefault(); com(b, 'Criando', async () => { pintar(await api('equipe', { nome: nome.value, senha: senha.value })); avisar('Acesso criado. Passe o nome e a senha para a pessoa.'); }); } },
       h('label', { for: 'n' }, 'Nome da pessoa'), nome, h('label', { for: 's' }, 'Senha para ela entrar'), senha, b)));
