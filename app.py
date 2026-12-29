@@ -7,6 +7,7 @@ etiqueta, registra a conferência com fotos e guarda tudo no Postgres.
 from __future__ import annotations
 
 import asyncio
+import calendar
 import contextlib
 import datetime
 import hashlib
@@ -45,7 +46,8 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 CODIGO_INICIAL = os.environ.get("CODIGO_INICIAL", "")
 COOKIE_SEGURO = os.environ.get("COOKIE_SEGURO", "1") != "0"
 SINCRONIZAR = os.environ.get("SINCRONIZAR", "1") != "0"
-DIAS_HISTORICO = int(os.environ.get("DIAS_HISTORICO", "60"))
+DIAS_HISTORICO = int(os.environ.get("DIAS_HISTORICO", "95"))
+ESPERA_PREPARO = int(os.environ.get("ESPERA_PREPARO", "90"))
 PAUSA_OLIST = float(os.environ.get("PAUSA_OLIST", "1.5"))
 INTERVALO = int(os.environ.get("INTERVALO_SEGUNDOS", "900"))
 MAX_MIDIA = 150 * 1024 * 1024
@@ -113,7 +115,10 @@ ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS tipo text NOT NULL DEFAULT '', A
   ADD COLUMN IF NOT EXISTS pago_por text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS compensado numeric(12,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS compensar_ate timestamptz, ADD COLUMN IF NOT EXISTS contas_em timestamptz;
 ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS causa text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS perdidos jsonb,
-  ADD COLUMN IF NOT EXISTS custo_canal numeric(12,2), ADD COLUMN IF NOT EXISTS custo_em timestamptz;
+  ADD COLUMN IF NOT EXISTS confirmada_em timestamptz, ADD COLUMN IF NOT EXISTS custo_canal numeric(12,2), ADD COLUMN IF NOT EXISTS custo_em timestamptz;
+CREATE TABLE IF NOT EXISTS preparos (
+  devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), total numeric(12,2) NOT NULL DEFAULT 0, cfop text NOT NULL DEFAULT '',
+  impede jsonb NOT NULL DEFAULT '[]', avisos jsonb NOT NULL DEFAULT '[]', em timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS custos (
   produto text PRIMARY KEY, custo numeric(12,2) NOT NULL, origem text NOT NULL, usuario_id int REFERENCES usuarios(id), em timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS devolucoes_codigos ON devolucoes USING gin (codigos);
@@ -141,6 +146,7 @@ CREATE TABLE IF NOT EXISTS notas_devolucao (
 CREATE TABLE IF NOT EXISTS emissoes (
   devolucao_id int PRIMARY KEY REFERENCES devolucoes(id), usuario_id int NOT NULL REFERENCES usuarios(id),
   estado text NOT NULL, nota_id bigint, detalhe text NOT NULL DEFAULT '', em timestamptz NOT NULL DEFAULT now());
+ALTER TABLE emissoes ADD COLUMN IF NOT EXISTS lote boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS reembolsos_amazon_canal (
   pedido text NOT NULL, em timestamptz NOT NULL, canal text NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
   itens jsonb NOT NULL, PRIMARY KEY (pedido, em, canal));
@@ -339,11 +345,14 @@ async def notas_do_trecho(inicio: datetime.date, fim: datetime.date, tem: set) -
         return await notas_do_trecho(inicio, meio, tem) + await notas_do_trecho(meio + datetime.timedelta(days=1), fim, tem)
 
 
+NOTAS_LIDAS = f"notas de devolução de cliente, {DIAS_HISTORICO} dias"
+
+
 async def sincronizar_olist() -> int:
     """Notas de devolução já emitidas no Olist, ligadas ao pedido da venda que elas referenciam."""
     hoje = datetime.datetime.now(BRT).date()
     tem = {r["id"] for r in await sql("SELECT id FROM notas_devolucao")}
-    completo = await sql("SELECT 1 FROM sincronizacao WHERE canal='notas de devolução de cliente'", um=True)
+    completo = await sql("SELECT 1 FROM sincronizacao WHERE canal=%s", (NOTAS_LIDAS,), um=True)
     n, fora = 0, 0
     for dias in range(0, 20 if completo else DIAS_HISTORICO, 10):
         fim = hoje - datetime.timedelta(days=dias)
@@ -371,7 +380,7 @@ async def sincronizar_olist() -> int:
     await sql("UPDATE emissoes e SET estado='erro', nota_id=NULL, detalhe='A nota ' || n.numero || ' foi cancelada no Olist.' "
               "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='3'")
     # só depois de ler o histórico inteiro sem erro as próximas leituras olham apenas os últimos dias
-    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES ('notas de devolução de cliente', now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()")
+    await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES (%s, now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()", (NOTAS_LIDAS,))
     return n
 
 
@@ -840,12 +849,12 @@ DIA_LIMITE = "(({}) + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo' - interval 
 # avaria no transporte ou erro do cliente, sem ninguém ter anotado ainda o que foi feito
 CONTESTAR = "(d.causa IN ('transporte', 'comprador') AND r.devolucao_id IS NULL)"
 # o prazo de quem ainda tem algo a fazer: responder ou conferir, contestar, pedir compensação e registrar no T-REX
-AGIR_ATE = (f"least(CASE WHEN c.devolucao_id IS NULL AND d.etapa IN ('responder', 'chegou') THEN d.prazo END, "
+AGIR_ATE = (f"least(CASE WHEN c.devolucao_id IS NULL AND d.confirmada_em IS NULL AND d.etapa IN ('responder', 'chegou') THEN d.prazo END, "
             f"CASE WHEN r.devolucao_id IS NULL AND d.compensar_ate > now() THEN d.compensar_ate END, "
             f"CASE WHEN {CONTESTAR} THEN d.prazo END, {DIA_LIMITE.format(REGISTRAR_ATE)})")
 FIM_DO_DIA = DIA_LIMITE.format(HOJE)
 FILTROS = {
-    "conferir": f"c.devolucao_id IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
+    "conferir": f"c.devolucao_id IS NULL AND d.confirmada_em IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
     "responder": "c.devolucao_id IS NULL AND d.etapa='responder' AND d.prazo > now()",
     "analise": "c.devolucao_id IS NULL AND d.etapa='analise'",
     "caminho": "c.devolucao_id IS NULL AND d.etapa='caminho'",
@@ -853,7 +862,7 @@ FILTROS = {
     "vence_hoje": f"{AGIR_ATE} >= now() AND {AGIR_ATE} <= {FIM_DO_DIA}",
     "vence_3": f"{AGIR_ATE} > {FIM_DO_DIA} AND {AGIR_ATE} <= {FIM_DO_DIA} + interval '3 days'",
     "vence_7": f"{AGIR_ATE} > {FIM_DO_DIA} + interval '3 days' AND {AGIR_ATE} <= {FIM_DO_DIA} + interval '7 days'",
-    "vencidas": f"((c.devolucao_id IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)) OR coalesce({AGIR_ATE} < now(), false))",
+    "vencidas": f"((c.devolucao_id IS NULL AND d.confirmada_em IS NULL AND d.etapa='chegou' AND coalesce({VENCIDA}, false)) OR coalesce({AGIR_ATE} < now(), false))",
     "chegaram_hoje": f"(c.recebida_em AT TIME ZONE 'America/Sao_Paulo')::date = {HOJE}",
     "problema_mes": f"c.estado <> 'perfeito' AND c.recebida_em >= date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo'",
     "compensar": "d.compensar_ate > now() AND r.devolucao_id IS NULL",
@@ -1571,6 +1580,8 @@ async def api_resultado(req: Request):
 async def nota_possivel(d: dict) -> dict:
     """A nota só existe depois da conferência e com venda no Olist. Devolve a conferência."""
     c = await sql("SELECT estado, faltando FROM conferencias WHERE devolucao_id=%s", (d["id"],), um=True)
+    if not c and d["confirmada_em"]:  # entrega antiga, confirmada em lote: volta tudo o que o canal devolveu
+        c = {"estado": "", "faltando": []}
     if not c:
         raise Recusa("Conclua a conferência antes.")
     if c["estado"] == "vazio":
@@ -1581,6 +1592,9 @@ async def nota_possivel(d: dict) -> dict:
 
 
 def avisos_da_conferencia(r: dict, c: dict) -> dict:
+    data = str(r["venda"]["data"] or "")[:10]
+    if data and datetime.date.fromisoformat(data) < tres_meses_atras():
+        r["impede"].append("A venda tem mais de 3 meses.")
     if c["estado"] in ("trocado", "errado"):
         r["avisos"].append("O produto que chegou não é o vendido, ou veio usado. Confira se esta nota deve mesmo ser emitida.")
     return r
@@ -1617,6 +1631,102 @@ async def conferir_chave():
             await asyncio.sleep(espera)
 
 
+# espera nota: voltou para a Pliar, segundo o canal ou a conferência, e nenhuma nota de devolução foi criada
+SEM_NENHUMA_NOTA = f"{FILTROS['sem_nota']} AND nd.numero IS NULL"
+
+
+def tres_meses_atras() -> datetime.date:
+    """Prazo que Nicolas deu em 29/12/2026: a nota de devolução só sai até 3 meses depois da venda."""
+    hoje = datetime.datetime.now(BRT).date()
+    ano, mes = (hoje.year, hoje.month - 3) if hoje.month > 3 else (hoje.year - 1, hoje.month + 9)
+    return hoje.replace(year=ano, month=mes, day=min(hoje.day, calendar.monthrange(ano, mes)[1]))
+
+
+async def preparar_nota(d: dict) -> dict:
+    """Monta a nota de devolução para conferência e diz o que impede ou pede atenção. Não cria nada no Olist."""
+    if not (d["nota"] or {}).get("id"):
+        d["nota"] = await canais.nota_de_venda(d["pedido"], d["canal"] if d["canal"].startswith("Amazon") else "") if d["pedido"] else None
+        if d["nota"]:
+            await sql("UPDATE devolucoes SET nota=%s WHERE id=%s", (Jsonb(d["nota"]), d["id"]))
+    if not (d["nota"] or {}).get("id"):
+        return {"total": 0, "itens": [], "avisos": [], "impede": ["A nota de venda deste pedido não está no Olist."]}
+    r = canais.montar_devolucao(await canais.olist_sem_pressa(f"/notas/{d['nota']['id']}"), d["faltando"] or [])
+    avisos_da_conferencia(r, d)
+    if d["estado"]:
+        return r
+    if not float(d["reembolso"]):
+        r["avisos"].append("O canal não registrou reembolso ao comprador.")
+    # sem conferência ninguém contou as peças: só segue direto se o canal diz que voltou o pedido inteiro
+    vendidas = await canais.talvez(canais.comprado(d["canal"], d["pedido"]))
+    if not vendidas:
+        r["avisos"].append("O canal não disse quantas unidades foram vendidas. Confira se voltou o pedido inteiro.")
+    elif sum(i["quantidade"] for i in vendidas) != sum(i["quantidade"] for i in d["itens"]):
+        r["avisos"].append("Voltou só parte do pedido. Confira o pacote e marque as peças que faltam.")
+    if await sql("SELECT 1 FROM devolucoes WHERE canal=%s AND pedido=%s AND id<>%s AND tipo<>'reclamacao' AND situacao_canal NOT IN ('CANCELLED', 'cancelled') LIMIT 1",
+                 (d["canal"], d["pedido"], d["id"]), um=True):
+        r["avisos"].append("O pedido tem mais de uma devolução. Faça uma nota só, com tudo o que voltou.")
+    return r
+
+
+async def preparar_notas() -> None:
+    """Uma vez por dia por devolução, ou de novo depois da conferência. Devagar, para não disputar o Olist com a expedição."""
+    fila = await sql(f"SELECT d.*, c.estado, c.faltando {JUNCAO_TUDO} LEFT JOIN preparos p ON p.devolucao_id=d.id WHERE {SEM_NENHUMA_NOTA} "
+                     "AND (p.em IS NULL OR p.em < now() - interval '1 day' OR p.em < c.alterada_em) ORDER BY p.em NULLS FIRST, d.id LIMIT 400")
+    for d in fila:
+        try:
+            r = await preparar_nota(d)
+        except CanalErro as e:
+            log("preparo de nota:", d["id"], e)
+            continue
+        await sql("INSERT INTO preparos (devolucao_id, total, cfop, impede, avisos) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (devolucao_id) DO UPDATE "
+                  "SET total=EXCLUDED.total, cfop=EXCLUDED.cfop, impede=EXCLUDED.impede, avisos=EXCLUDED.avisos, em=now()",
+                  (d["id"], r["total"], ", ".join(sorted({i["cfop"] for i in r["itens"]} - {""})), Jsonb(r["impede"]), Jsonb(r["avisos"])))
+    if fila:
+        notas = await ler_notas_pendentes()
+        soma: dict[tuple, list] = {}
+        motivos: dict[str, int] = {}
+        for x in notas:
+            g = soma.setdefault((x["grupo"], x["canal"]), [0, 0.0])
+            g[0] += 1
+            g[1] += float(x["total"] or x["valor"])
+            for m in {*x["impede"], *x["avisos"]}:
+                motivos[m] = motivos.get(m, 0) + 1
+        log("notas pendentes:", ", ".join(f"{g} {c}={n} (R$ {v:.2f})" for (g, c), (n, v) in sorted(soma.items())))
+        log("notas pendentes, motivos:", "; ".join(f"{n}x {m}" for m, n in sorted(motivos.items(), key=lambda p: -p[1])[:12]))
+
+
+async def ciclo_preparo() -> None:
+    await asyncio.sleep(ESPERA_PREPARO)  # depois da primeira leitura dos canais e das notas já emitidas
+    while True:
+        try:
+            await preparar_notas()
+            await emitir_lote()
+        except Exception as e:  # noqa: BLE001
+            log(f"falha preparar_notas: {type(e).__name__}: {str(e)[:300]}")
+        await asyncio.sleep(INTERVALO)
+
+
+async def ler_notas_pendentes() -> list[dict]:
+    """grupo: criada (existe no Olist sem autorização), lendo, impedida, conferir (tem aviso), espera (chegada recente ou não confirmada) ou pronta."""
+    linhas = await sql("SELECT d.id, d.canal, d.pedido, d.itens, d.comprado, d.valor, coalesce(d.entregue_em, d.canal_em) AS entregue_em, d.nota->>'numero' AS nota_venda, d.nota->>'data' AS nota_data, "
+                       f"c.estado, c.recebida_em, nd.numero AS nd_numero, nd.situacao AS nd_situacao, p.total, p.cfop, p.impede, p.avisos, e.estado AS emissao, e.detalhe AS emissao_detalhe, coalesce({LOTE_ENTREGUES}, false) AS liberada "
+                       f"{JUNCAO_TUDO} LEFT JOIN emissoes e ON e.devolucao_id=d.id LEFT JOIN preparos p ON p.devolucao_id=d.id WHERE {FILTROS['sem_nota']} ORDER BY coalesce(d.entregue_em, d.canal_em), d.id")
+    for x in linhas:
+        x["impede"], x["avisos"] = x["impede"] or [], x["avisos"] or []
+        x["grupo"] = ("criada" if x["nd_numero"] else "lendo" if x["total"] is None else "impedida" if x["impede"] else "conferir" if x["avisos"] or x["emissao"] in ("erro", "conferir", "incerta")
+                      else "pronta" if x["liberada"] or x["estado"] else "espera")
+        if x["emissao_detalhe"]:
+            x["avisos"].append(x["emissao_detalhe"])
+    return linhas
+
+
+async def api_notas(req: Request):
+    """Todas as notas de devolução que faltam, já montadas para conferência."""
+    await usuario(req)
+    return saida({"notas": [{**{k: v for k, v in x.items() if k not in ("itens", "comprado", "nd_situacao")}, "produto": _itens(x["itens"]), "foto": foto_da_linha(x),
+                             "nd_situacao": canais.SITUACAO_NOTA.get(x["nd_situacao"], x["nd_situacao"])} for x in await ler_notas_pendentes()]})
+
+
 async def api_nota(req: Request):
     """Nota de devolução preenchida a partir da venda, só para conferir. Nada é criado no Olist."""
     await usuario(req)
@@ -1635,6 +1745,12 @@ async def api_transmitir(req: Request):
     d, b = await achar(req), await corpo(req)
     if b.get("confirmo") is not True:
         raise Recusa("Confirme a nota antes de transmitir.")
+    await emitir_nota(d, u, b.get("total"), b.get("ciente") is True)
+    return await api_detalhe(req)
+
+
+async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
+    """Cria, confere e transmite. Devolve a nota como ficou; qualquer problema vira Recusa e fica anotado na emissão."""
     c = await nota_possivel(d)
     problema = await chave_do_olist()
     if problema:
@@ -1666,9 +1782,9 @@ async def api_transmitir(req: Request):
         r = avisos_da_conferencia(canais.montar_devolucao(v, c["faltando"]), c)
         if r["impede"]:
             await parar("erro", r["impede"][0])
-        if b.get("total") != r["total"]:
+        if total != r["total"]:
             await parar("erro", "O valor da nota mudou. Abra a nota de novo e confira.")
-        if r["avisos"] and b.get("ciente") is not True:
+        if r["avisos"] and not ciente:
             await parar("erro", "Leia os avisos da nota e marque que está de acordo.")
         if not id_nota:
             ja = await canais.achar_devolucao(r["venda"]["chave"], r["total"])
@@ -1677,7 +1793,7 @@ async def api_transmitir(req: Request):
                 await guardar(ja)
                 if str(ja.get("situacao")) != "1":
                     await sql("UPDATE emissoes SET estado='transmitida', nota_id=%s, detalhe='', em=now() WHERE devolucao_id=%s", (id_nota, d["id"]))
-                    return await api_detalhe(req)
+                    return {"numero": str(ja.get("numero") or ""), "situacao": str(ja.get("situacao"))}
             else:
                 id_nota = await canais.criar_devolucao(v, r)
                 await evento(d["id"], u, "nota de devolução criada", {"nota": id_nota, "valor": r["total"]})
@@ -1704,7 +1820,47 @@ async def api_transmitir(req: Request):
         await parar("conferir" if id_nota else "erro", f"O Olist não concluiu: {str(e)[:200]}. {'A nota foi criada; toque de novo para transmitir.' if id_nota else 'Nenhuma nota foi criada.'}", 502)
     await sql("UPDATE emissoes SET estado='transmitida', detalhe='', em=now() WHERE devolucao_id=%s", (d["id"],))
     await evento(d["id"], u, "nota de devolução transmitida", {"nota": id_nota, "numero": t["numero"], "situacao": t["situacao"]})
-    return await api_detalhe(req)
+    return t
+
+
+# Lote autorizado por Nicolas em 29/12/2026, com o contador de acordo: Shopee e Mercado Livre, pacote entregue até 21/12,
+# venda de no máximo 3 meses e sem nada mais a contestar. Só entra nota sem nenhum aviso. LOTE_MAXIMO = quantas emitir ao todo.
+LOTE_MAXIMO = 1
+LOTE_ENTREGUES = ("d.canal IN ('Shopee', 'Mercado Livre') AND d.etapa='chegou' AND d.tipo <> 'reclamacao' AND NOT d.manual "
+                  "AND coalesce(d.entregue_em, d.canal_em) < timestamptz '2026-12-22 00:00-03' AND (d.prazo IS NULL OR d.prazo < now()) "
+                  f"AND (d.compensar_ate IS NULL OR d.compensar_ate < now()) AND NOT coalesce({CONTESTAR}, false) AND coalesce(r.contestacao, '') <> 'aberta'")
+VENDA_RECENTE = f"(d.nota->>'data')::date >= {HOJE} - interval '3 months'"
+
+
+async def emitir_lote() -> None:
+    if not await lido_ate(NOTAS_LIDAS):
+        return  # sem o histórico completo de notas não dá para garantir que não haja repetida
+    feitas = (await sql("SELECT count(*) AS n FROM emissoes WHERE lote OR estado='andamento'", um=True))["n"]
+    if feitas >= LOTE_MAXIMO:
+        return
+    u = await sql("SELECT id, nome FROM usuarios WHERE admin AND ativo ORDER BY id LIMIT 1", um=True)
+    fila = await sql(f"SELECT d.id, p.total {JUNCAO_TUDO} JOIN preparos p ON p.devolucao_id=d.id LEFT JOIN emissoes e ON e.devolucao_id=d.id "
+                     f"WHERE {SEM_NENHUMA_NOTA} AND {LOTE_ENTREGUES} AND {VENDA_RECENTE} AND e.devolucao_id IS NULL "
+                     "AND p.impede='[]' AND p.avisos='[]' AND p.total > 0 ORDER BY coalesce(d.entregue_em, d.canal_em), d.id LIMIT %s", (LOTE_MAXIMO - feitas,))
+    falhas = 0
+    for x in fila:
+        d = await sql("UPDATE devolucoes SET confirmada_em=coalesce(confirmada_em, now()) WHERE id=%s RETURNING *", (x["id"],), um=True)
+        await evento(d["id"], u, "entrega confirmada em lote, para a nota de devolução", {})
+        try:
+            t = await emitir_nota(d, u, float(x["total"]), False)
+            falhas = 0
+            log(f"lote de notas: devolução {d['id']} nota {t['numero']} situação {canais.SITUACAO_NOTA.get(t['situacao'], t['situacao'])}")
+        except Recusa as e:
+            falhas += 1
+            log(f"lote de notas: devolução {d['id']} parou:", str(e)[:300])
+        finally:
+            await sql("UPDATE emissoes SET lote=true WHERE devolucao_id=%s", (d["id"],))
+        e = await sql("SELECT estado FROM emissoes WHERE devolucao_id=%s", (d["id"],), um=True)
+        # nota incerta, ou três recusas seguidas: para tudo até alguém olhar
+        if (e or {}).get("estado") == "incerta" or falhas >= 3:
+            log("lote de notas: interrompido")
+            break
+        await asyncio.sleep(3)
 
 
 def tipo_real(inicio: bytes) -> str | None:
@@ -2143,7 +2299,7 @@ async def vida(app):
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
-               asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()),
+               asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()), asyncio.create_task(ciclo_preparo()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
@@ -2163,7 +2319,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
     Route("/api/devolucoes/{id:int}/nota/transmitir", api_transmitir, methods=["POST"]), Route("/api/etiqueta", api_etiqueta, methods=["POST"]), Route("/api/chegadas", api_chegadas),
     Route("/api/devolucoes/{id:int}/midia", api_midia, methods=["POST"]), Route("/midia/{id:uuid}", ver_midia),
-    Route("/api/resumo", api_resumo), Route("/api/erros", api_erros), Route("/api/custos", api_custos, methods=["GET", "POST"]), Route("/api/devolucoes/{id:int}/culpa", api_culpa, methods=["POST"]), Route("/api/relatorio", api_relatorio),
+    Route("/api/resumo", api_resumo), Route("/api/notas", api_notas), Route("/api/erros", api_erros), Route("/api/custos", api_custos, methods=["GET", "POST"]), Route("/api/devolucoes/{id:int}/culpa", api_culpa, methods=["POST"]), Route("/api/relatorio", api_relatorio),
     Route("/api/reclamacoes", api_reclamacoes), Route("/api/reembolsos", api_reembolsos), Route("/api/devolucoes.xlsx", api_excel),
     Route("/api/t-rex.xlsx", api_trex), Route("/api/t-rex", api_trex_feito, methods=["POST"]),
     Mount("/static", StaticFiles(directory=BASE / "static")),

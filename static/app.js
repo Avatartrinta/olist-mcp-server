@@ -219,7 +219,7 @@ async function telaPainel() {
     h('div', { class: 'quadros' },
       quadro('Chegaram hoje', k.chegaram_hoje, 'Pacotes lidos e conferidos hoje.', 'Tudo o que alguém bipou e conferiu desde a meia-noite.', () => irLista('chegaram_hoje', canal)),
       quadro('Falta conferir', k.conferir, x.sem_bipe ? `${x.sem_bipe} ${x.sem_bipe === 1 ? 'entregue' : 'entregues'} desde 27/12 sem bipe.` : 'Nenhuma entrega nova sem bipe.', 'O canal diz que o pacote já está na Pliar e ninguém conferiu no app. Se não estiver na bancada, procure e fale com a transportadora.', () => irLista('conferir', canal)),
-      quadro('Falta a nota de devolução', k.sem_nota, k.sem_nota ? `${reais(x.sem_nota_valor)}. A mais antiga espera ${haDias(espera)}.` : 'Tudo o que chegou tem nota.', 'Voltaram para a Pliar, segundo o canal, e não têm nota de devolução autorizada no Olist. A nota só é feita depois da conferência.', () => irLista('sem_nota', canal), k.sem_nota > 0),
+      quadro('Falta a nota de devolução', k.sem_nota, k.sem_nota ? `${reais(x.sem_nota_valor)}. A mais antiga espera ${haDias(espera)}.` : 'Tudo o que chegou tem nota.', 'Voltaram para a Pliar, segundo o canal, e não têm nota de devolução autorizada no Olist. A nota só é feita depois da conferência.', () => { location.hash = 'notas' + (canal ? '/' + encodeURIComponent(canal) : ''); }, k.sem_nota > 0),
       quadro('A caminho', k.caminho, k.atrasadas ? `${k.atrasadas} ${k.atrasadas === 1 ? 'atrasada ou parada' : 'atrasadas ou paradas'}.` : 'Nenhuma atrasada.', 'O comprador já pediu a devolução e o pacote ainda não chegou.', () => { location.hash = 'chegadas' + (canal ? '/' + encodeURIComponent(canal) : ''); }),
       quadro('Com problema no mês', k.problema_mes, k.problema_mes ? `${reais(x.problema_valor)} em produtos.` : 'Nenhuma até agora.', 'Conferidas neste mês em que o produto veio errado, incompleto, avariado, usado ou o pacote veio vazio.', () => irLista('problema_mes', canal))),
     comoFunciona(),
@@ -920,6 +920,32 @@ async function telaTaxa() {
     ordens, r.produtos.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje taxa' }, h('thead', {}, h('tr', {}, ['Produto', 'Devolvidas', 'Vendidas', 'Taxa', 'Motivo mais comum'].map(t => h('th', { scope: 'col' }, t)))), corpo)) : h('p', { class: 'vazio' }, 'Nenhuma devolução no período.'));
 }
 
+// Notas de devolução que faltam, montadas a partir da venda. Aqui só se confere: a transmissão é na tela de cada devolução.
+const GRUPOS_NOTA = { pronta: ['Prontas', 'O pedido voltou inteiro, segundo o canal, e a nota de venda permite a devolução.'], espera: ['Esperando conferência', 'Chegaram há poucos dias, ainda dá para contestar ou falta prova de que o pacote voltou. Confira o pacote antes de fazer a nota.'], conferir: ['Conferir antes', 'A nota pode ser feita, mas tem um ponto para olhar.'],
+  impedida: ['Impedidas', 'O app não consegue fazer estas notas.'], criada: ['Criadas sem autorização', 'Já existem no Olist, pendentes ou rejeitadas. Não crie outra.'], lendo: ['Preparando', 'O app ainda está lendo a nota de venda.'] };
+let grupoNotas = 'pronta';
+async function telaNotas(canal, pronto) {
+  const vez = ++estado.vez;
+  if (!pronto) moldura('lista', carregando());
+  let r = pronto;
+  try { r ||= await api('notas'); } catch (e) { if (vez === estado.vez) moldura('lista', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const canais = [...new Set(r.notas.map(n => n.canal))].sort(), doCanal = r.notas.filter(n => !canal || n.canal === canal);
+  const de = g => doCanal.filter(n => n.grupo === g), soma = l => l.reduce((t, n) => t + Number(n.total || n.valor), 0);
+  if (!de(grupoNotas).length) grupoNotas = Object.keys(GRUPOS_NOTA).find(g => de(g).length) || 'pronta';
+  const cel = (nome, ...x) => h('td', { 'data-nome': nome }, ...x), lista = de(grupoNotas);
+  moldura('lista', h('h1', {}, 'Notas de devolução que faltam'),
+    h('p', { class: 'suave' }, 'Devoluções que o canal deu como entregues na Pliar e que não têm nota autorizada.'),
+    chipsDeCanal(canais, canal, c => { location.hash = 'notas' + (c ? '/' + encodeURIComponent(c) : ''); }),
+    h('div', { class: 'quadros' }, Object.entries(GRUPOS_NOTA).filter(([g]) => de(g).length || g === 'pronta').map(([g, [t]]) => h('button', { class: 'cartao numero-grande escolha', 'aria-pressed': String(g === grupoNotas), onclick: () => { grupoNotas = g; telaNotas(canal, r); } },
+      h('span', { class: 'forte' }, t), h('strong', {}, String(de(g).length)), h('span', { class: 'suave' }, reais(soma(de(g))))))),
+    h('p', { class: 'suave' }, GRUPOS_NOTA[grupoNotas][1]),
+    lista.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje' }, h('thead', {}, h('tr', {}, ['Entregue em', 'Produto', 'Marketplace', 'Pedido', 'NF venda', 'Valor da nota', 'Situação', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'so-leitor' }, 'Abrir'))))),
+      h('tbody', {}, lista.map(n => h('tr', {}, cel('Entregue em', n.entregue_em ? data(n.entregue_em) : 'Não informado'), cel('Produto', h('span', { class: 'com-foto' }, n.foto && h('img', { src: n.foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'quebra curto' }, n.produto || 'Produto não informado'))),
+        cel('Marketplace', selo(n.canal)), cel('Pedido', h('span', { class: 'quebra' }, n.pedido || 'Sem pedido')), cel('NF venda', n.nota_venda || 'Não achada'), cel('Valor da nota', Number(n.total) ? reais(n.total) : 'Sem valor'),
+        cel('Situação', n.grupo === 'criada' ? `Nota ${n.nd_numero}, ${n.nd_situacao}` : [...n.impede, ...n.avisos].join(' ') || (n.estado ? `Conferida: ${ESTADO[n.estado]}` : n.grupo === 'pronta' ? 'Pronta para emitir' : 'Falta conferir o pacote')), h('td', {}, h('a', { class: 'elo', href: '#devolucao/' + n.id }, 'Abrir'))))))) : h('p', { class: 'vazio' }, 'Nenhuma nota faltando.'));
+}
+
 // Uma devolução por linha, com os campos da planilha. No computador é tabela; no celular cada linha vira um bloco.
 const rel = { q: '', periodo: '30', canal: '', situacao: 'todas', motivo: '', tipo: '', ordem: 'recentes', completa: false };
 const PRINCIPAIS = ['pedido', 'aberta', 'canal', 'valor', 'produtos', 'motivo', 'onde', 'estado', 'decisao', 'reembolso', 'pago_por', 'feito', 'deu_certo', 'recuperado', 'nota_devolucao', 'falta'];
@@ -1005,6 +1031,7 @@ function irPara() {
   else if (t === 'fotos') telaFotos();
   else if (t === 'dados') id === 'graficos' ? telaDados() : id === 'produtos' ? telaTaxa() : id === 'erros' ? telaErros() : id === 'custos' ? telaCustos() : telaRelatorio();
   else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : id === 'perdidas' ? telaPerdidas() : telaReclamacoes();
+  else if (t === 'notas') telaNotas(decodeURIComponent(id || ''));
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();
   else if (t === 'chegadas') telaChegadas(decodeURIComponent(id || ''));
