@@ -1863,6 +1863,22 @@ async def comparar_impostos() -> None:
     log("fiscal: fim")
 
 
+async def contar_consumidor() -> None:
+    """Consumidor final e DIFAL nas notas do app e nas feitas à mão no Olist. Só leitura; só contagem vai para o log."""
+    for grupo, onde, quantas in (("feitas à mão", "NOT IN", 40), ("do app", "IN", 200)):
+        conta, exemplos = {}, {}
+        for x in await sql(f"SELECT id, numero FROM notas_devolucao WHERE situacao IN ('6', '7') AND id {onde} (SELECT nota_id FROM emissoes WHERE nota_id IS NOT NULL) ORDER BY id DESC LIMIT %s", (quantas,)):
+            try:
+                xml = (await canais.olist_sem_pressa(f"/notas/{x['id']}/xml")).get("xmlNfe") or ""
+            except CanalErro:
+                continue
+            final = re.search(r"<indFinal>(\d)<", xml)
+            chave = f"consumidor final={ {'1': 'sim', '0': 'não'}.get(final[1] if final else '', '?')}, DIFAL {'maior que zero' if canais.impostos_do_xml(xml)['vICMSUFDest'] else 'zero'}"
+            conta[chave] = conta.get(chave, 0) + 1
+            exemplos.setdefault(chave, []).append(x["numero"])
+        log(f"consumidor: notas {grupo}:", "; ".join(f"{k}: {n} (ex. {', '.join(exemplos[k][:4])})" for k, n in conta.items()) or "nenhuma")
+
+
 emitindo: set[asyncio.Task] = set()
 
 
@@ -2023,7 +2039,7 @@ async def ciclo_preparo() -> None:
             await preparar_notas()
             await emitir_lote()
             if vez == 0:
-                await comparar_impostos()
+                await contar_consumidor()
             if vez % 12 == 0:
                 await relatar_fora()
         except Exception as e:  # noqa: BLE001
