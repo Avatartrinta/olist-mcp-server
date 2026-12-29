@@ -867,15 +867,19 @@ async def api_equipe(req: Request):
         d = await corpo(req)
         if d.get("id"):
             if int(d["id"]) == u["id"]:
-                raise Recusa("Você não pode desativar o próprio acesso.")
-            await sql("UPDATE usuarios SET ativo=%s WHERE id=%s", (bool(d.get("ativo")), int(d["id"])))
+                raise Recusa("Você não pode mudar o próprio acesso.")
+            if "admin" in d:
+                await sql("UPDATE usuarios SET admin=%s WHERE id=%s", (d["admin"] is True, int(d["id"])))
+                log(f"equipe: usuário {int(d['id'])} administrador={d['admin'] is True}, por {u['id']}")
+            else:
+                await sql("UPDATE usuarios SET ativo=%s WHERE id=%s", (bool(d.get("ativo")), int(d["id"])))
         else:
             nome, senha = nome_senha(d)
             r = await sql("INSERT INTO usuarios (nome, senha) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING id",
                           (nome, cifra(senha)), um=True)
             if not r:
                 raise Recusa("Já existe alguém com esse nome.")
-    return saida({"equipe": await sql("SELECT id, nome, admin, ativo FROM usuarios ORDER BY ativo DESC, nome")})
+    return saida({"eu": u["id"], "equipe": await sql("SELECT id, nome, admin, ativo FROM usuarios ORDER BY ativo DESC, nome")})
 
 
 # ---------- devoluções ----------
@@ -2574,6 +2578,19 @@ class Cabecalhos:
         await self.app(scope, receive, envia if scope["type"] == "http" else send)
 
 
+async def segundo_administrador() -> None:
+    """Pedido do Nicolas em 29/12/2026: Thiago02 com o mesmo acesso que ele. Roda uma vez só; depois vale o que for marcado em Conta."""
+    feito = "Thiago02 administrador"
+    if await lido_ate(feito):
+        return
+    r = await sql("UPDATE usuarios SET admin=true WHERE nome='Thiago02' AND ativo RETURNING id", um=True)
+    if r:
+        await marcar_lido(feito, datetime.datetime.now(UTC))
+        log("equipe: Thiago02 agora é administrador")
+    else:
+        log("equipe: não existe Thiago02 ativo; usuários:", ", ".join(f"{x['nome']} (admin={x['admin']}, ativo={x['ativo']})" for x in await sql("SELECT nome, admin, ativo FROM usuarios ORDER BY id")))
+
+
 @contextlib.asynccontextmanager
 async def vida(app):
     MIDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -2581,6 +2598,7 @@ async def vida(app):
     async with pool.connection() as con:
         await con.execute(ESQUEMA)
     await sql("DELETE FROM sessoes WHERE expira < now()")
+    await segundo_administrador()
     leitura, chave = asyncio.create_task(conferir_leitura()), asyncio.create_task(conferir_chave())
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),

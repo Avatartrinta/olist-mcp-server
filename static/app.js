@@ -1055,7 +1055,8 @@ async function telaConta() {
     const b = h('button', { class: 'botao cheio', style: 'margin-top:1rem' }, 'Criar acesso');
     equipe.replaceChildren(h('section', { class: 'cartao' }, h('h2', {}, 'Equipe'), h('table', {}, h('tbody', {}, r.equipe.map(p => {
       const bt = h('button', { class: 'botao', onclick: () => com(bt, 'Salvando', async () => pintar(await api('equipe', { id: p.id, ativo: !p.ativo }))) }, p.ativo ? 'Desativar' : 'Reativar');
-      return h('tr', {}, h('td', {}, p.nome), h('td', {}, p.admin ? 'Administrador' : bt));
+      const ad = h('button', { class: 'botao', onclick: () => com(ad, 'Salvando', async () => pintar(await api('equipe', { id: p.id, admin: !p.admin }))) }, p.admin ? 'Tirar de administrador' : 'Tornar administrador');
+      return h('tr', {}, h('td', {}, p.nome), h('td', {}, p.id === r.eu ? 'Administrador (você)' : h('div', { class: 'linha-botoes' }, p.admin && h('span', { class: 'etq boa' }, 'Administrador'), p.ativo && ad, !p.admin && bt)));
     }))),
     h('form', { onsubmit: ev => { ev.preventDefault(); com(b, 'Criando', async () => { pintar(await api('equipe', { nome: nome.value, senha: senha.value })); avisar('Acesso criado. Passe o nome e a senha para a pessoa.'); }); } },
       h('label', { for: 'n' }, 'Nome da pessoa'), nome, h('label', { for: 's' }, 'Senha para ela entrar'), senha, b)));
