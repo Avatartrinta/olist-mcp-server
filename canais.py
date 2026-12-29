@@ -637,6 +637,15 @@ async def pedido_de_venda(pedido: str) -> dict | None:
     }
 
 
+async def venda_ml(pedido: str) -> dict:
+    """Carrinho e tipo de envio do pedido. No carrinho, o Olist guarda a venda pelo número do carrinho e faz uma nota só."""
+    o = await ml_get(f"/orders/{pedido}")
+    carrinho, envio = str(o.get("pack_id") or ""), (o.get("shipping") or {}).get("id")
+    irmaos = len((await ml_get(f"/packs/{carrinho}")).get("orders") or []) if carrinho else 1
+    e = await ml_get(f"/shipments/{envio}") if envio else {}
+    return {"carrinho": carrinho, "pedidos": irmaos, "full": "fulfillment" in (e.get("logistic_type"), (e.get("logistic") or {}).get("type"))}
+
+
 def cfops(nota: dict) -> set[str]:
     return {str(i.get("cfop") or "") for i in nota.get("itens") or []} - {""}
 

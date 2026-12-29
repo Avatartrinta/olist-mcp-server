@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import hmac
 import io
+import itertools
 import json
 import os
 import re
@@ -1644,16 +1645,24 @@ def tres_meses_atras() -> datetime.date:
 
 async def preparar_nota(d: dict) -> dict:
     """Monta a nota de devolução para conferência e diz o que impede ou pede atenção. Não cria nada no Olist."""
+    ml = await canais.talvez(canais.venda_ml(d["pedido"])) if d["canal"] == "Mercado Livre" and d["pedido"] else None
     if not (d["nota"] or {}).get("id"):
         d["nota"] = await canais.nota_de_venda(d["pedido"], d["canal"] if d["canal"].startswith("Amazon") else "") if d["pedido"] else None
+        if ml and not (d["nota"] or {}).get("id") and ml["carrinho"]:
+            d["nota"] = await canais.nota_de_venda(ml["carrinho"]) or d["nota"]
         if d["nota"]:
             await sql("UPDATE devolucoes SET nota=%s WHERE id=%s", (Jsonb(d["nota"]), d["id"]))
+    if ml and ml["full"] and not (d["nota"] or {}).get("id"):
+        return {"total": 0, "itens": [], "avisos": [], "impede": ["A venda saiu do Full e a nota dela não está no Olist."]}
     if not (d["nota"] or {}).get("id"):
         return {"total": 0, "itens": [], "avisos": [], "impede": ["A nota de venda deste pedido não está no Olist."]}
     r = canais.montar_devolucao(await canais.olist_sem_pressa(f"/notas/{d['nota']['id']}"), d["faltando"] or [])
     avisos_da_conferencia(r, d)
     if d["estado"]:
         return r
+    if d["canal"] == "Mercado Livre" and (not ml or ml["pedidos"] > 1):
+        r["avisos"].append("A venda foi num carrinho com mais de um pedido, e a nota de venda cobre todos. Confira o que voltou."
+                           if ml else "O Mercado Livre não respondeu se a venda foi num carrinho. Confira se a nota é só deste pedido.")
     if not float(d["reembolso"]):
         r["avisos"].append("O canal não registrou reembolso ao comprador.")
     # sem conferência ninguém contou as peças: só segue direto se o canal diz que voltou o pedido inteiro
@@ -1671,7 +1680,7 @@ async def preparar_nota(d: dict) -> dict:
 async def preparar_notas() -> None:
     """Uma vez por dia por devolução, ou de novo depois da conferência. Devagar, para não disputar o Olist com a expedição."""
     fila = await sql(f"SELECT d.*, c.estado, c.faltando {JUNCAO_TUDO} LEFT JOIN preparos p ON p.devolucao_id=d.id WHERE {SEM_NENHUMA_NOTA} "
-                     "AND (p.em IS NULL OR p.em < now() - interval '1 day' OR p.em < c.alterada_em) ORDER BY p.em NULLS FIRST, d.id LIMIT 400")
+                     "AND (p.em IS NULL OR p.em < now() - interval '1 day' OR (d.canal='Mercado Livre' AND p.em < '2026-12-29 15:40+00') OR p.em < c.alterada_em) ORDER BY p.em NULLS FIRST, d.id LIMIT 400")
     for d in fila:
         try:
             r = await preparar_nota(d)
@@ -1695,12 +1704,26 @@ async def preparar_notas() -> None:
         log("notas pendentes, motivos:", "; ".join(f"{n}x {m}" for m, n in sorted(motivos.items(), key=lambda p: -p[1])[:12]))
 
 
+async def relatar_fora() -> None:
+    """Quem ficou sem nota e por quê, em linhas curtas no log. Sem dados do comprador."""
+    for x in await ler_notas_pendentes():
+        if x["canal"] in ("Shopee", "Mercado Livre"):
+            log(f"sem nota: {x['grupo']} | {x['canal']} | {x['pedido']} | {str(x['entregue_em'] or '')[:10]} | venda {x['nota_venda'] or ''} {x['nota_data'] or ''} | R$ {x['total'] or x['valor']} | "
+                f"{(x['nd_numero'] or '')} | {' '.join([*x['impede'], *x['avisos']])}")
+    for x in await sql("SELECT d.pedido, d.valor, p.total, e.nota_id FROM emissoes e JOIN devolucoes d ON d.id=e.devolucao_id JOIN preparos p ON p.devolucao_id=d.id "
+                       "WHERE e.lote AND e.estado='transmitida' AND d.canal='Mercado Livre'"):
+        v = await canais.talvez(canais.venda_ml(x["pedido"]))
+        log(f"emitida ML: {x['pedido']} | canal R$ {x['valor']} | nota R$ {x['total']} | {'sem resposta' if not v else str(v['pedidos']) + ' pedidos no carrinho'}")
+
+
 async def ciclo_preparo() -> None:
     await asyncio.sleep(ESPERA_PREPARO)  # depois da primeira leitura dos canais e das notas já emitidas
-    while True:
+    for vez in itertools.count():
         try:
             await preparar_notas()
             await emitir_lote()
+            if vez % 12 == 0:
+                await relatar_fora()
         except Exception as e:  # noqa: BLE001
             log(f"falha preparar_notas: {type(e).__name__}: {str(e)[:300]}")
         await asyncio.sleep(INTERVALO)
@@ -1825,7 +1848,7 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
 
 # Lote autorizado por Nicolas em 29/12/2026, com o contador de acordo: Shopee e Mercado Livre, pacote entregue até 21/12,
 # venda de no máximo 3 meses e sem nada mais a contestar. Só entra nota sem nenhum aviso. LOTE_MAXIMO = quantas emitir ao todo.
-LOTE_MAXIMO = 400
+LOTE_MAXIMO = 0  # parado por Nicolas em 29/12/2026: nada vai à Sefaz, ele confere antes
 PAUSA_LOTE = int(os.environ.get("PAUSA_LOTE", "12"))  # o limite de consultas do Olist é dividido com a expedição
 SEM_VEZ = "'O Olist não concluiu: erro 429%%'"  # o Olist pediu para esperar: a única falha que o lote tenta de novo sozinho
 LOTE_ENTREGUES = ("d.canal IN ('Shopee', 'Mercado Livre') AND d.etapa='chegou' AND d.tipo <> 'reclamacao' AND NOT d.manual "
