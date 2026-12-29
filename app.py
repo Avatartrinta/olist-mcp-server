@@ -1877,7 +1877,7 @@ def ate_o_fim(f):
 
 
 # Nicolas, 29/12/2026 14h08: "pode também autorizar as notas de devolução pendentes no tiny". Vale só para estas 22, do lote daquele dia.
-AUTORIZAR = {"134795", "134806", "134810", "134813", "134822", *(str(n) for n in range(134895, 134912))}
+AUTORIZAR: set[str] = set()  # parado em 29/12/2026, 14h25: Nicolas viu "consumidor final" nas notas. Só volta com novo ok dele.
 AUTORIZAR_ATE = datetime.datetime(2026, 12, 30, 15, tzinfo=UTC)
 
 
