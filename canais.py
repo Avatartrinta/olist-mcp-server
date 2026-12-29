@@ -10,6 +10,7 @@ import csv
 import datetime
 import gzip
 import io
+import html
 import json
 import os
 import re
@@ -828,7 +829,13 @@ class SemResposta(CanalErro):
     """O pedido de criação saiu e não houve resposta clara: a nota pode ou não existir."""
 
 
-def dados_da_nota(v: dict, r: dict) -> dict:
+async def origens_da_venda(id_nota: int) -> dict:
+    """Origem fiscal de cada item, como saiu na venda. Sem ela o Olist não transmite item cujo cadastro foi excluído."""
+    xml = (await olist_get(f"/notas/{id_nota}/xml", None, (3, 10))).get("xmlNfe") or ""
+    return {html.unescape(m[1]): m[2] for m in re.finditer(r"<det .*?<cProd>(.*?)</cProd>.*?<orig>(\d)</orig>.*?</det>", xml, re.S)}
+
+
+def dados_da_nota(v: dict, r: dict, origens: dict) -> dict:
     """Nota no formato da API v2: mesmo cliente, itens e preços da venda, que vai referenciada."""
     cli = v.get("cliente") or {}
     end = cli.get("endereco") or {}
@@ -839,7 +846,7 @@ def dados_da_nota(v: dict, r: dict) -> dict:
     for i in r["itens"]:
         o = por_codigo[i["codigo"], i["nome"]]
         itens.append({"item": {k: x for k, x in {
-            "id_produto": o.get("idProduto"), "codigo": i["codigo"], "descricao": i["nome"], "unidade": o.get("unidade") or "UN", "ncm": i["ncm"],
+            "id_produto": o.get("idProduto"), "codigo": i["codigo"], "descricao": i["nome"], "unidade": o.get("unidade") or "UN", "ncm": i["ncm"], "origem": origens.get(i["codigo"], ""),
             "quantidade": f"{i['quantidade']:g}", "valor_unitario": str(i["valor_unitario"]), "tipo": "P"}.items() if x}})
     data = "/".join(reversed((r["venda"]["data"] or "").split("-")))
     return {"nota_fiscal": {
@@ -854,10 +861,11 @@ def dados_da_nota(v: dict, r: dict) -> dict:
 
 async def criar_devolucao(v: dict, r: dict) -> int:
     """Cria a nota pendente no Olist e devolve o id. Nunca repete sozinha, para não duplicar."""
+    origens = await origens_da_venda(v["id"])
     try:
         async with httpx.AsyncClient(timeout=60) as http:
             resp = await http.post(f"{OLIST_V2_URL}/nota.fiscal.incluir.php", data={
-                "token": OLIST_V2_TOKEN, "formato": "json", "nota": json.dumps(dados_da_nota(v, r), ensure_ascii=False)})
+                "token": OLIST_V2_TOKEN, "formato": "json", "nota": json.dumps(dados_da_nota(v, r, origens), ensure_ascii=False)})
         ret = resp.json()["retorno"]
     except (httpx.ConnectError, httpx.ConnectTimeout):
         raise CanalErro("sem conexão com o Olist") from None
@@ -913,6 +921,8 @@ async def transmitir(id_nota: int) -> dict:
         det = d.get("detalhe") or d.get("status")
         recusa = "; ".join([str(det["mensagem"]), *(str(x.get("mensagem") or x) for x in det.get("detalhes") or [] if x)])[:300] \
             if isinstance(det, dict) and det.get("mensagem") else str(det)[:300]
+    elif "<erro>" in str(d.get("xml")):  # o Olist barrou antes da Sefaz e a nota segue pendente
+        recusa = " ".join(re.sub(r"<[^>]+>", "", html.unescape(m)).strip() for m in re.findall(r"<erro>(.*?)</erro>", d["xml"], re.S))[:300]
     for espera in (2, 4, 6):
         await asyncio.sleep(espera)
         n = await olist_get(f"/notas/{id_nota}", None, (3, 10))

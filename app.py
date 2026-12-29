@@ -1812,7 +1812,7 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
         else:
             t = {"numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao")), "recusa": ""}
         if t["situacao"] in ("1", "5", "10"):
-            await parar("conferir", f"A nota {t['numero']} foi criada, mas a Sefaz não autorizou"
+            await parar("conferir", f"A nota {t['numero']} foi criada, mas não foi autorizada"
                                     f"{': ' + t['recusa'] if t['recusa'] else ''}. Veja o motivo no Olist.")
     except canais.SemResposta:
         await parar("incerta", "O Olist não respondeu, e a nota pode ter sido criada. Espere um minuto e toque de novo: o app procura a nota antes de criar outra.", 502)
@@ -1840,13 +1840,14 @@ async def emitir_lote() -> None:
     ja = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE lote AND estado='incerta') AS incertas, "
                    f"count(*) FILTER (WHERE lote AND estado IN ('erro', 'conferir') AND detalhe NOT LIKE {SEM_VEZ}) AS paradas FROM emissoes WHERE lote OR estado='andamento'", (), um=True)
     feitas = ja["n"]
-    if feitas >= LOTE_MAXIMO or ja["incertas"] or ja["paradas"] >= 5:
+    if feitas >= LOTE_MAXIMO or ja["incertas"] or ja["paradas"] >= 12:
         log(f"lote de notas: não segue, {feitas} feitas, {ja['incertas']} sem resposta, {ja['paradas']} paradas")
         return
     u = await sql("SELECT id, nome FROM usuarios WHERE admin AND ativo ORDER BY id LIMIT 1", um=True)
     fila = await sql(f"SELECT d.id, p.total {JUNCAO_TUDO} JOIN preparos p ON p.devolucao_id=d.id LEFT JOIN emissoes e ON e.devolucao_id=d.id "
                      f"WHERE {FILTROS['sem_nota']} AND {LOTE_ENTREGUES} AND {VENDA_RECENTE} AND ((e.devolucao_id IS NULL AND nd.numero IS NULL) "
-                     f"OR (e.lote AND e.estado IN ('erro', 'conferir') AND e.detalhe LIKE {SEM_VEZ})) "
+                     f"OR (e.lote AND e.estado IN ('erro', 'conferir') AND e.detalhe LIKE {SEM_VEZ}) "
+                     "OR (e.estado='andamento' AND e.em < now() - interval '6 minutes')) "
                      "AND p.impede='[]' AND p.avisos='[]' AND p.total > 0 ORDER BY coalesce(d.entregue_em, d.canal_em), d.id LIMIT %s", (LOTE_MAXIMO - feitas,))
     falhas = 0
     for x in fila:
