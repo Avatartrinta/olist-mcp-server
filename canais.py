@@ -849,7 +849,7 @@ def dados_da_nota(v: dict, r: dict) -> dict:
             "codigo": cli.get("codigo"), "nome": cli.get("nome"), "tipo_pessoa": cli.get("tipoPessoa"), "cpf_cnpj": cli.get("cpfCnpj"),
             "ie": cli.get("inscricaoEstadual"), "endereco": end.get("endereco"), "numero": end.get("numero"), "complemento": end.get("complemento"),
             "bairro": end.get("bairro"), "cep": end.get("cep"), "cidade": end.get("municipio"), "uf": end.get("uf"), "atualizar_cliente": "N"}.items() if x},
-        "itens": itens, "frete_por_conta": "R", "valor_frete": "0.00", "valor_desconto": f"{r['desconto']:.2f}"}}
+        "itens": itens, "frete_por_conta": "S", "valor_frete": "0.00", "valor_desconto": f"{r['desconto']:.2f}"}}
 
 
 async def criar_devolucao(v: dict, r: dict) -> int:

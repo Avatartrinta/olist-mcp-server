@@ -1825,7 +1825,9 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
 
 # Lote autorizado por Nicolas em 29/12/2026, com o contador de acordo: Shopee e Mercado Livre, pacote entregue até 21/12,
 # venda de no máximo 3 meses e sem nada mais a contestar. Só entra nota sem nenhum aviso. LOTE_MAXIMO = quantas emitir ao todo.
-LOTE_MAXIMO = 1
+LOTE_MAXIMO = 400
+PAUSA_LOTE = int(os.environ.get("PAUSA_LOTE", "12"))  # o limite de consultas do Olist é dividido com a expedição
+SEM_VEZ = "'O Olist não concluiu: erro 429%%'"  # o Olist pediu para esperar: a única falha que o lote tenta de novo sozinho
 LOTE_ENTREGUES = ("d.canal IN ('Shopee', 'Mercado Livre') AND d.etapa='chegou' AND d.tipo <> 'reclamacao' AND NOT d.manual "
                   "AND coalesce(d.entregue_em, d.canal_em) < timestamptz '2026-12-22 00:00-03' AND (d.prazo IS NULL OR d.prazo < now()) "
                   f"AND (d.compensar_ate IS NULL OR d.compensar_ate < now()) AND NOT coalesce({CONTESTAR}, false) AND coalesce(r.contestacao, '') <> 'aberta'")
@@ -1835,12 +1837,16 @@ VENDA_RECENTE = f"(d.nota->>'data')::date >= {HOJE} - interval '3 months'"
 async def emitir_lote() -> None:
     if not await lido_ate(NOTAS_LIDAS):
         return  # sem o histórico completo de notas não dá para garantir que não haja repetida
-    feitas = (await sql("SELECT count(*) AS n FROM emissoes WHERE lote OR estado='andamento'", um=True))["n"]
-    if feitas >= LOTE_MAXIMO:
+    ja = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE lote AND estado='incerta') AS incertas, "
+                   f"count(*) FILTER (WHERE lote AND estado IN ('erro', 'conferir') AND detalhe NOT LIKE {SEM_VEZ}) AS paradas FROM emissoes WHERE lote OR estado='andamento'", (), um=True)
+    feitas = ja["n"]
+    if feitas >= LOTE_MAXIMO or ja["incertas"] or ja["paradas"] >= 5:
+        log(f"lote de notas: não segue, {feitas} feitas, {ja['incertas']} sem resposta, {ja['paradas']} paradas")
         return
     u = await sql("SELECT id, nome FROM usuarios WHERE admin AND ativo ORDER BY id LIMIT 1", um=True)
     fila = await sql(f"SELECT d.id, p.total {JUNCAO_TUDO} JOIN preparos p ON p.devolucao_id=d.id LEFT JOIN emissoes e ON e.devolucao_id=d.id "
-                     f"WHERE {SEM_NENHUMA_NOTA} AND {LOTE_ENTREGUES} AND {VENDA_RECENTE} AND e.devolucao_id IS NULL "
+                     f"WHERE {FILTROS['sem_nota']} AND {LOTE_ENTREGUES} AND {VENDA_RECENTE} AND ((e.devolucao_id IS NULL AND nd.numero IS NULL) "
+                     f"OR (e.lote AND e.estado IN ('erro', 'conferir') AND e.detalhe LIKE {SEM_VEZ})) "
                      "AND p.impede='[]' AND p.avisos='[]' AND p.total > 0 ORDER BY coalesce(d.entregue_em, d.canal_em), d.id LIMIT %s", (LOTE_MAXIMO - feitas,))
     falhas = 0
     for x in fila:
@@ -1851,7 +1857,7 @@ async def emitir_lote() -> None:
             falhas = 0
             log(f"lote de notas: devolução {d['id']} nota {t['numero']} situação {canais.SITUACAO_NOTA.get(t['situacao'], t['situacao'])}")
         except Recusa as e:
-            falhas += 1
+            falhas += "erro 429" not in str(e)
             log(f"lote de notas: devolução {d['id']} parou:", str(e)[:300])
         finally:
             await sql("UPDATE emissoes SET lote=true WHERE devolucao_id=%s", (d["id"],))
@@ -1860,7 +1866,10 @@ async def emitir_lote() -> None:
         if (e or {}).get("estado") == "incerta" or falhas >= 3:
             log("lote de notas: interrompido")
             break
-        await asyncio.sleep(3)
+        await asyncio.sleep(PAUSA_LOTE)
+    if fila:
+        log("lote de notas:", ", ".join(f"{x['canal']} {x['estado']}={x['n']} (R$ {x['v']})" for x in await sql(
+            "SELECT d.canal, e.estado, count(*) AS n, sum(p.total) AS v FROM emissoes e JOIN devolucoes d ON d.id=e.devolucao_id JOIN preparos p ON p.devolucao_id=d.id WHERE e.lote GROUP BY 1, 2 ORDER BY 1, 2")))
 
 
 def tipo_real(inicio: bytes) -> str | None:
