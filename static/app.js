@@ -145,15 +145,29 @@ function barras(linhas, texto = l => String(l.total)) {
   return h('ul', { class: 'barras' }, linhas.map(l => h('li', { title: `${l.nome}: ${texto(l)}` }, h('span', { class: 'quebra curto' }, l.nome), h('span', { class: 'numero' }, texto(l)),
     h('span', { class: 'trilho' }, h('span', { style: `width:${Math.max(1.5, l.total / maior * 100)}%` })))));
 }
-const avisosDosCanais = canais => canais.filter(c => !c.ligado || c.erro).map(c => h('p', { class: 'nota' }, c.ligado
+const avisosDosCanais = canais => canais.filter(c => !c.ligado || c.erro || c.parado).map(c => h('p', { class: 'nota' }, c.ligado && !c.erro
+  ? `${c.canal}: sem leitura nova desde ${hora(c.ultimo_ok)}. Os dados podem estar atrasados.` : c.ligado
   ? `${c.canal}: a última leitura falhou (${c.erro}). ${c.ultimo_ok ? 'Os dados são de ' + hora(c.ultimo_ok) + '.' : ''}`
   : c.canal === 'Olist' ? 'Olist ainda não está ligado: a lista de peças e a busca por pedido não aparecem.' : `${c.canal} ainda não está ligado: as devoluções desse canal não aparecem.`));
 const irLista = (filtro, canal = '') => { location.hash = `lista/${filtro}${canal ? '/' + encodeURIComponent(canal) : ''}`; };
 const nDevolucoes = n => `${n} ${n === 1 ? 'devolução' : 'devoluções'}`;
 
 // ---------- painel ----------
+// O caminho da devolução e de quem é a vez em cada ponto.
+const FASES = [['aberto', 'Aberta', 'Pliar ou canal'], ['caminho', 'A caminho', 'Transporte'], ['conferir', 'Conferir', 'Recebimento'], ['nota', 'Nota', 'Fiscal'], ['dinheiro', 'Dinheiro', 'Administrativo'], ['encerrado', 'Encerrada', 'Ninguém']];
+function deQuemEAVez(r) {
+  const d = r.devolucao, aberta = r.resultado?.contestacao === 'aberta';
+  return { aberto: d.etapa === 'analise' ? 'O canal está decidindo. A Pliar não precisa fazer nada agora.' : 'Vez da Pliar: responder no site do canal.',
+    caminho: 'Vez do transporte. O pacote ainda não chegou.', conferir: r.conferencia ? 'Vez do recebimento: registrar no T-REX.' : 'Vez do recebimento: conferir e fotografar.',
+    nota: r.nota_devolucao ? 'Vez do fiscal: conferir e autorizar a nota no Olist.' : 'Vez do fiscal: criar a nota de devolução.',
+    dinheiro: aberta ? 'Contestação aberta: esperando o canal responder.' : d.pago_por === 'confirmar' && r.resultado ? 'Falta confirmar no extrato quem pagou o reembolso.' : 'Vez do administrativo: anotar o resultado e o valor recuperado.',
+    encerrado: 'Produto, nota e dinheiro resolvidos.' }[r.fase];
+}
+const blocoFase = r => r.fase && h('section', { class: 'cartao fase' }, h('ol', { class: 'trilho', 'aria-hidden': 'true' }, FASES.map(([id]) => h('li', { class: FASES.findIndex(f => f[0] === r.fase) >= FASES.findIndex(f => f[0] === id) ? 'ja' : null }))),
+  h('p', {}, h('span', { class: 'forte' }, `Etapa ${FASES.findIndex(f => f[0] === r.fase) + 1} de 6, ${FASES.find(f => f[0] === r.fase)[1].toLowerCase()}. `), deQuemEAVez(r)));
 // Na ordem do trabalho. Cada tarefa diz o que é e leva para a lista certa.
 const TAREFAS = [
+  ['sem_chegar', 'Pedir mais tempo ao canal', 'O prazo para contestar acaba em até 3 dias e o pacote ainda não chegou. Vencido, o canal aceita a devolução sozinho.', true],
   ['responder', 'Responder no canal', 'O marketplace espera a nossa resposta e tem prazo.', true],
   ['compensar', 'Pedir compensação à Shopee', 'A Shopee reembolsou o comprador e abriu prazo para a Pliar pedir o valor.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
@@ -222,6 +236,8 @@ async function telaPainel() {
       quadro('Falta a nota de devolução', k.sem_nota, k.sem_nota ? `${reais(x.sem_nota_valor)}. A mais antiga espera ${haDias(espera)}.` : 'Tudo o que chegou tem nota.', 'Voltaram para a Pliar, segundo o canal, e não têm nota de devolução autorizada no Olist. A nota só é feita depois da conferência.', () => { location.hash = 'notas' + (canal ? '/' + encodeURIComponent(canal) : ''); }, k.sem_nota > 0),
       quadro('A caminho', k.caminho, k.atrasadas ? `${k.atrasadas} ${k.atrasadas === 1 ? 'atrasada ou parada' : 'atrasadas ou paradas'}.` : 'Nenhuma atrasada.', 'O comprador já pediu a devolução e o pacote ainda não chegou.', () => { location.hash = 'chegadas' + (canal ? '/' + encodeURIComponent(canal) : ''); }),
       quadro('Com problema no mês', k.problema_mes, k.problema_mes ? `${reais(x.problema_valor)} em produtos.` : 'Nenhuma até agora.', 'Conferidas neste mês em que o produto veio errado, incompleto, avariado, usado ou o pacote veio vazio.', () => irLista('problema_mes', canal))),
+    h('section', {}, h('h2', {}, 'Onde está cada devolução'), h('p', { class: 'suave' }, 'Só encerra quando o produto, a nota e o dinheiro estão resolvidos.'),
+      h('ol', { class: 'fluxo' }, FASES.map(([id, nome, vez]) => h('li', {}, h('button', { class: 'cartao', onclick: () => irLista('fase_' + id, canal) }, h('strong', {}, String(k['fase_' + id])), h('span', { class: 'forte' }, nome), h('span', { class: 'suave' }, id === 'encerrado' ? 'Tudo resolvido' : vez)))))),
     comoFunciona(),
     h('section', {}, h('h2', {}, `Chegaram hoje (${k.chegaram_hoje})`), r.hoje.length ? [tabelaDeHoje(r.hoje), k.chegaram_hoje > r.hoje.length && h('button', { class: 'botao', style: 'margin-top:.7rem', onclick: () => irLista('chegaram_hoje', canal) }, 'Ver todas')] : h('p', { class: 'cartao suave' }, 'Nenhum pacote conferido hoje ainda. Assim que alguém ler uma etiqueta e concluir a conferência, ele aparece aqui.')),
     h('section', {}, h('h2', {}, 'O que fazer agora'),
@@ -286,9 +302,9 @@ async function telaChegadas(canal) {
 }
 
 // ---------- lista ----------
-const ABAS = [['vence_hoje', 'Último dia'], ['vence_3', 'Até 3 dias'], ['vence_7', 'Até 7 dias'], ['contestar', 'Contestar'], ['erros', 'Erros da PLIAR'], ['chegaram_hoje', 'Chegaram hoje'], ['problema_mes', 'Com problema no mês'], ['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['sem_nota', 'Chegaram sem nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
-const VAZIO = { vence_hoje: 'Nada vence hoje.', vence_3: 'Nada vence nos próximos 3 dias.', vence_7: 'Nada vence entre 4 e 7 dias.', contestar: 'Nada para contestar agora.', erros: 'Nenhuma marcada como erro da PLIAR.', chegaram_hoje: 'Nenhum pacote conferido hoje ainda.', problema_mes: 'Nenhuma com problema neste mês.', sem_nota: 'Tudo o que chegou tem nota de devolução.', compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
-const EXPLICA = { vence_hoje: 'O prazo acaba hoje. Resolva antes de tudo.', vence_3: 'O prazo acaba nos próximos 3 dias.', vence_7: 'O prazo acaba entre 4 e 7 dias.', contestar: 'Avaria no transporte ou erro do cliente. O app não envia nada: conteste no site do canal e anote o resultado aqui.', erros: 'Marcadas como erro da PLIAR. O custo está em Relatório, Nossos erros.', chegaram_hoje: 'Conferidas hoje, da mais nova para a mais antiga.', problema_mes: 'Conferidas neste mês em que o produto não veio perfeito.', sem_nota: 'O canal diz que voltaram para a Pliar, conferidas ou não, e não há nota de devolução autorizada no Olist. Confirme que o pacote chegou antes de fazer a nota.', compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Baixe a planilha, registre no T-REX (C Return) e marque aqui. Passe pelo menos uma vez por semana, sempre no mesmo dia.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal ou de registrar no T-REX. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
+const ABAS = [['fase_aberto', 'Etapa: aberta'], ['fase_caminho', 'Etapa: a caminho'], ['fase_conferir', 'Etapa: conferir'], ['fase_nota', 'Etapa: nota'], ['fase_dinheiro', 'Etapa: dinheiro'], ['fase_encerrado', 'Etapa: encerrada'], ['sem_chegar', 'Prazo acaba antes de chegar'], ['vence_hoje', 'Último dia'], ['vence_3', 'Até 3 dias'], ['vence_7', 'Até 7 dias'], ['contestar', 'Contestar'], ['erros', 'Erros da PLIAR'], ['chegaram_hoje', 'Chegaram hoje'], ['problema_mes', 'Com problema no mês'], ['responder', 'Responder no canal'], ['conferir', 'Para conferir'], ['caminho', 'A caminho'], ['atrasadas', 'Atrasadas'], ['compensar', 'Pedir compensação'], ['analise', 'Em análise pelo canal'], ['registrar', 'Registrar no T-REX'], ['nota', 'Falta a nota'], ['sem_nota', 'Chegaram sem nota'], ['contestando', 'Em contestação'], ['resultado', 'Falta o resultado'], ['conferidas', 'Conferidas'], ['vencidas', 'Prazo vencido'], ['todas', 'Todas']];
+const VAZIO = { fase_aberto: 'Nenhuma nesta etapa.', fase_caminho: 'Nenhuma nesta etapa.', fase_conferir: 'Nenhuma nesta etapa.', fase_nota: 'Nenhuma nesta etapa.', fase_dinheiro: 'Nenhuma nesta etapa.', fase_encerrado: 'Nenhuma encerrada ainda.', sem_chegar: 'Nenhuma com prazo acabando na estrada.', vence_hoje: 'Nada vence hoje.', vence_3: 'Nada vence nos próximos 3 dias.', vence_7: 'Nada vence entre 4 e 7 dias.', contestar: 'Nada para contestar agora.', erros: 'Nenhuma marcada como erro da PLIAR.', chegaram_hoje: 'Nenhum pacote conferido hoje ainda.', problema_mes: 'Nenhuma com problema neste mês.', sem_nota: 'Tudo o que chegou tem nota de devolução.', compensar: 'Nenhuma compensação para pedir.', conferir: 'Nenhuma devolução entregue esperando conferência.', responder: 'Nenhum caso esperando resposta.', caminho: 'Nada a caminho.', atrasadas: 'Nenhuma atrasada.', analise: 'Nenhum caso em análise pelo canal.', registrar: 'Nenhuma devolução do FBA Onsite esperando registro no T-REX.', nota: 'Nenhuma conferida sem nota de devolução.', contestando: 'Nenhuma contestação esperando resposta.', resultado: 'Todas as conferidas têm resultado anotado.', conferidas: 'As devoluções conferidas aparecem aqui.', vencidas: 'Nenhuma com prazo vencido.', todas: 'Nenhuma devolução.' };
+const EXPLICA = { fase_aberto: 'O comprador pediu e a decisão ainda não saiu. A vez é da Pliar quando há prazo para responder, e do canal quando está em análise.', fase_caminho: 'Vez do transporte. O pacote está voltando.', fase_conferir: 'Vez do recebimento: conferir o pacote ou, no FBA Onsite, registrar no T-REX.', fase_nota: 'Vez do fiscal: criar a nota ou autorizar no Olist a que está pendente.', fase_dinheiro: 'Vez do administrativo: anotar o resultado, acompanhar a contestação ou confirmar no extrato quem pagou.', fase_encerrado: 'Produto, nota e dinheiro resolvidos.', sem_chegar: 'O prazo para contestar acaba em até 3 dias e o pacote ainda não chegou. Peça mais tempo ao atendimento do canal.', vence_hoje: 'O prazo acaba hoje. Resolva antes de tudo.', vence_3: 'O prazo acaba nos próximos 3 dias.', vence_7: 'O prazo acaba entre 4 e 7 dias.', contestar: 'Avaria no transporte ou erro do cliente. O app não envia nada: conteste no site do canal e anote o resultado aqui.', erros: 'Marcadas como erro da PLIAR. O custo está em Relatório, Nossos erros.', chegaram_hoje: 'Conferidas hoje, da mais nova para a mais antiga.', problema_mes: 'Conferidas neste mês em que o produto não veio perfeito.', sem_nota: 'O canal diz que voltaram para a Pliar, conferidas ou não, e não há nota de devolução autorizada no Olist. Confirme que o pacote chegou antes de fazer a nota.', compensar: 'Peça no site da Shopee antes do prazo e anote aqui o que foi feito.', responder: 'O canal espera a nossa resposta. Responda no site dele antes do prazo.', conferir: 'Pacotes entregues. Abra a devolução com o pacote na mão.', caminho: 'O comprador já postou ou vai postar. Nada a fazer agora.', atrasadas: 'Passaram da previsão de entrega ou estão sem movimento há mais de 5 dias.', analise: 'O canal está decidindo. Nada a fazer agora.', registrar: 'A Amazon dá 7 dias depois da chegada. Baixe a planilha, registre no T-REX (C Return) e marque aqui. Passe pelo menos uma vez por semana, sempre no mesmo dia.', nota: 'Abra a devolução para ver a nota preenchida.', contestando: 'Quando o canal responder, anote se deu certo.', resultado: 'Anote se houve contestação, o que foi feito e o valor recuperado.', conferidas: 'Pacotes já abertos e conferidos.', vencidas: 'Passou o prazo de contestar no canal ou de registrar no T-REX. Se o pacote está aí, ainda vale conferir.', todas: 'Tudo o que foi lido dos canais.' };
 // uma passada: baixar a planilha, preencher o T-REX e marcar tudo de uma vez
 function passarTrex(lista) {
   const prontas = lista.filter(d => d.estado).map(d => d.id), n = prontas.length;
@@ -320,7 +336,7 @@ async function telaLista(filtro, canal) {
         h('div', { class: 'abas canais-abas', role: 'group', 'aria-label': 'Marketplace' }, [{ canal: '', n: total }, ...d.por_canal].map(c =>
           h('button', { 'aria-pressed': String(canal === c.canal), onclick: () => irLista(filtro, c.canal) }, c.canal || 'Todos os canais', h('span', {}, String(c.n))))),
         faixasDePrazo(d.contagem, filtro, canal),
-        h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => !FAIXAS.some(([f]) => f === k)).filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
+        h('div', { class: 'abas', role: 'group', 'aria-label': 'Situação' }, ABAS.filter(([k]) => !FAIXAS.some(([f]) => f === k) && (k === filtro || !k.startsWith('fase_'))).filter(([k]) => d.contagem[k] || k === filtro || k === 'conferir').map(([k, t]) =>
           h('button', { 'aria-pressed': String(filtro === k), onclick: () => irLista(k, canal) }, t, h('span', {}, String(d.contagem[k]))))),
         h('p', { class: 'suave' }, EXPLICA[filtro]), filtro === 'registrar' && d.devolucoes.length > 0 ? passarTrex(d.devolucoes) : '',
         d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, q.value.trim() ? 'Nada encontrado com essa busca nesta situação.' : VAZIO[filtro]));
@@ -442,28 +458,39 @@ async function telaReceber() {
       foto,
       h('form', { onsubmit: ev => { ev.preventDefault(); if (campo.value.trim()) buscar(campo.value); } }, campo, ok)),
     resultado, corpo);
+  const naoAchadas = h('div', {});
+  const pintarLeituras = r => naoAchadas.replaceChildren(...(r.leituras.length ? [h('h2', {}, `Códigos que não achei (${r.leituras.length})`), h('p', { class: 'suave' }, 'Ficam guardados e o app procura de novo a cada leitura dos canais.'),
+    h('ul', { class: 'lista', style: 'margin-bottom:1.5rem' }, r.leituras.map(x => {
+      const tirar = h('button', { class: 'elo', onclick: () => com(tirar, 'Tirando', async () => pintarLeituras(await api('leituras', { codigo: x.codigo }))) }, 'Tirar da lista');
+      return h('li', { class: 'cartao' }, h('div', { class: 'linha' }, h('span', { class: 'forte quebra' }, x.codigo), x.id || x.pedido ? h('span', { class: 'etq boa' }, 'Achei agora') : h('span', { class: 'etq' }, 'Procurando')),
+        h('p', { class: 'suave' }, `${x.por}, ${hora(x.em)}`), h('div', { class: 'linha-botoes' }, (x.id || x.pedido) && h('button', { class: 'botao cheio', onclick: () => { if (x.id) location.hash = 'devolucao/' + x.id; else { campo.value = x.codigo; buscar(x.codigo); scrollTo(0, 0); } } }, 'Abrir'), tirar));
+    }))] : []));
+  api('leituras').then(r => { if (vez === estado.vez) pintarLeituras(r); }, () => { /* a lista volta na próxima abertura */ });
   if (matchMedia('(pointer:fine)').matches) campo.focus(); // no computador o leitor USB digita direto aqui
   try {
     const d = await api('devolucoes?filtro=conferir');
     if (vez !== estado.vez) return;
     estado.usuario = d.usuario;
-    corpo.replaceChildren(h('h2', {}, `Entregues esperando conferência (${d.devolucoes.length})`), d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, VAZIO.conferir));
+    corpo.replaceChildren(naoAchadas, h('h2', {}, `Entregues esperando conferência (${d.devolucoes.length})`), d.devolucoes.length ? h('ul', { class: 'lista' }, d.devolucoes.map(d => cartao(d))) : h('p', { class: 'vazio' }, VAZIO.conferir));
   } catch (e) { if (vez === estado.vez) corpo.replaceChildren(h('p', { class: 'nota urgente' }, e.message)); }
 }
 // A foto pode ser lida errado: mostra o que leu e a pessoa confirma tocando na devolução.
 function mostrarEtiqueta(r, onde) {
   const caixa = h('div', {});
-  if (r.devolucoes.length) caixa.append(h('p', {}, h('strong', {}, r.devolucoes.length === 1 ? 'É esta devolução? ' : 'Qual destas é a sua? '), 'Confira o pedido com a etiqueta e toque para abrir.'), h('ul', { class: 'lista' }, r.devolucoes.map(d => cartao(d))));
+  if (r.devolucoes.length === 1 && r.devolucoes[0].estado) mostrarBusca(r, caixa);
+  else if (r.devolucoes.length) caixa.append(h('p', {}, h('strong', {}, r.devolucoes.length === 1 ? 'É esta devolução? ' : 'Qual destas é a sua? '), 'Confira o pedido com a etiqueta e toque para abrir.'), h('ul', { class: 'lista' }, r.devolucoes.map(d => cartao(d))));
   else mostrarBusca(r, caixa);
   onde.replaceChildren(h('section', { style: 'margin-bottom:1.2rem' }, r.lidos.length > 0 && h('p', { class: 'nota boa' }, 'Li na etiqueta: ', h('span', { class: 'forte quebra' }, r.lidos.join(' · ')), '. Se estiver errado, corrija no campo acima e busque.'), caixa));
 }
 function mostrarBusca(r, onde) {
+  const um = r.devolucoes.length === 1 && r.devolucoes[0];
+  if (um?.estado) { onde.replaceChildren(h('section', { style: 'margin-bottom:1rem' }, h('p', { class: 'nota urgente', role: 'status' }, h('strong', {}, 'Este pacote já foi recebido. '), `${um.conferida_por} conferiu em ${hora(um.recebida_em)}. A data não muda.`), h('ul', { class: 'lista' }, cartao(um)))); return; }
   if (r.devolucoes.length === 1) { location.hash = 'devolucao/' + r.devolucoes[0].id; return; }
   if (r.devolucoes.length) { onde.replaceChildren(h('h2', {}, 'Este código tem mais de uma devolução'), h('ul', { class: 'lista', style: 'margin-bottom:1rem' }, r.devolucoes.map(d => cartao(d)))); return; }
   if (r.venda) {
     const v = r.venda;
     const b = h('button', { class: 'botao cheio', onclick: () => com(b, 'Registrando', async () => { location.hash = 'devolucao/' + (await api('nova', { pedido: v.pedido })).id; }) }, 'Receber esta devolução');
-    onde.replaceChildren(h('section', { class: 'cartao', style: 'margin-bottom:1rem' }, h('h2', {}, 'Achei a venda, mas sem devolução aberta no canal'),
+    onde.replaceChildren(h('section', { class: 'cartao', style: 'margin-bottom:1rem' }, h('h2', {}, v.nao_entregue ? 'Pacote da venda que voltou' : 'Achei a venda, mas sem devolução aberta no canal'), v.nao_entregue && h('p', { class: 'suave' }, 'A etiqueta é a da venda. O pacote voltou sem devolução aberta no canal.'),
       h('p', {}, `${v.canal}, pedido ${v.pedido}, ${v.numero ? `nota ${v.numero}, ` : ''}${reais(v.valor)}`), h('ul', {}, v.pecas.map(p => h('li', {}, `${p.quantidade}x ${p.nome}`))), b));
     return;
   }
@@ -693,6 +720,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   moldura(semPacote ? 'casos' : 'receber',
     h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'lista') }, 'Voltar')),
     d.compensar_ate && new Date(d.compensar_ate) > new Date() && !r.resultado && h('p', { class: 'nota urgente' }, `A Shopee reembolsou o comprador. Peça a compensação no site da Shopee até ${hora(d.compensar_ate)} e anote abaixo o que foi feito.`),
+    blocoFase(r),
     !semPacote && h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no T-REX', c?.registrada_em, 'registro'],
       ['Nota de devolução', r.nota_devolucao && !['Pendente', 'Rejeitada'].includes(r.nota_devolucao.situacao), 'nota'], ['Resultado', r.resultado && r.resultado.contestacao !== 'aberta', 'resultado']]
       .filter(Boolean).map(([t, feito, alvo], i) => h('li', { class: feito ? 'feito' : null }, h('button', { onclick: () => document.getElementById(alvo).scrollIntoView({ behavior: 'smooth' }) }, h('b', {}, feito ? icone('certo') : String(i + 1)), t, feito && h('span', { class: 'so-leitor' }, ', feito'))))),

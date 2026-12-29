@@ -464,7 +464,8 @@ def normaliza_shopee(x: dict, entregue: bool = False) -> dict:
     if situacao == "REQUESTED" and grupo == "nao_recebido":
         # quem decide é a Shopee: a tela não tem resposta do vendedor, e o due_date não é prazo da PLIAR
         etapa, prazo = "analise", None
-    elif situacao == "REQUESTED":
+    elif situacao == "REQUESTED" and not (volta and (rastreio or prazo)):
+        # com o pacote já voltando, o due_date é só a janela para oferecer acordo: vale o prazo de conferir e contestar
         etapa, prazo = "responder", ts(x.get("due_date"))
     elif situacao == "CANCELLED" or not volta:
         etapa, prazo = "sem_retorno", None
