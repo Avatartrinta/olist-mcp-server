@@ -905,6 +905,23 @@ def diferencas(n: dict, v: dict, r: dict) -> list[str]:
     return [nome for nome, certo in testes if not certo]
 
 
+def impostos_do_xml(xml: str) -> dict:
+    """Totais e itens fiscais de uma NF-e. Nada do comprador sai daqui."""
+    def um(tag, onde):
+        m = re.search(rf"<{tag}>(.*?)</{tag}>", onde, re.S)
+        return html.unescape(m[1]) if m else ""
+
+    def num(tag, onde):
+        return round(float(um(tag, onde) or 0), 2)
+    total = um("ICMSTot", xml)
+    itens = []
+    for det in re.findall(r"<det .*?</det>", xml, re.S):
+        icms, ipi = um("ICMS", det), um("IPI", det)
+        itens.append((um("cProd", det), float(um("qCom", det) or 0), num("vProd", det), num("vDesc", det), um("CST", icms), num("vBC", icms), float(um("pICMS", icms) or 0), num("vICMS", icms), num("vIPI", ipi)))
+    return {"numero": um("nNF", xml), "refs": set(re.findall(r"<(?:refNFe|chaveAcesso)>(\d{44})<", xml)), "chave": um("chNFe", xml), "hora": um("dhRecbto", xml), "status": um("cStat", um("infProt", xml) or xml[xml.find("<infProt"):]),
+            "itens": sorted(itens), **{t: num(t, total) for t in ("vNF", "vBC", "vICMS", "vIPI", "vICMSUFDest", "vPIS", "vCOFINS")}}
+
+
 async def achar_devolucao(chave: str, total: float) -> dict | None:
     """Nota de entrada recente que já referencia esta venda, feita pelo app ou direto no Olist."""
     hoje = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date()

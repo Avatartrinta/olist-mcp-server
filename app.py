@@ -379,7 +379,9 @@ async def sincronizar_olist() -> int:
     await sql("UPDATE emissoes e SET estado='conferir', detalhe='A Sefaz rejeitou a nota ' || n.numero || '. Veja o motivo no Olist.' "
               "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='5'")
     await sql("UPDATE emissoes e SET estado='erro', nota_id=NULL, detalhe='A nota ' || n.numero || ' foi cancelada no Olist.' "
-              "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado='transmitida' AND n.situacao='3'")
+              "FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado IN ('transmitida', 'pendente') AND n.situacao='3'")
+    # criada pelo app e transmitida por uma pessoa no Olist
+    await sql("UPDATE emissoes e SET estado='transmitida', detalhe='' FROM notas_devolucao n WHERE n.id=e.nota_id AND e.estado IN ('pendente', 'conferir') AND n.situacao IN ('6', '7')")
     # só depois de ler o histórico inteiro sem erro as próximas leituras olham apenas os últimos dias
     await sql("INSERT INTO sincronizacao (canal, ultimo_ok) VALUES (%s, now()) ON CONFLICT (canal) DO UPDATE SET ultimo_ok=now()", (NOTAS_LIDAS,))
     return n
@@ -1716,12 +1718,38 @@ async def relatar_fora() -> None:
         log(f"emitida ML: {x['pedido']} | canal R$ {x['valor']} | nota R$ {x['total']} | {'sem resposta' if not v else str(v['pedidos']) + ' pedidos no carrinho'}")
 
 
+async def comparar_impostos() -> None:
+    """Confere cada nota do app contra a nota de venda: chave referenciada, itens, ICMS e IPI. Só leitura; o resultado vai para o log."""
+    for x in await sql("SELECT d.pedido, d.canal, d.nota->>'id' AS venda, d.nota->>'numero' AS venda_numero, e.nota_id, e.estado FROM emissoes e JOIN devolucoes d ON d.id=e.devolucao_id "
+                       "WHERE e.nota_id IS NOT NULL ORDER BY e.nota_id"):
+        quem = f"{x['canal']} | {x['pedido']} | venda {x['venda_numero']}"
+        try:
+            v = canais.impostos_do_xml((await canais.olist_sem_pressa(f"/notas/{x['venda']}/xml")).get("xmlNfe") or "")
+            if x["estado"] != "transmitida":
+                n = await canais.olist_sem_pressa(f"/notas/{x['nota_id']}")
+                dif = [f"{nome} {float(n.get(c) or 0)} x {v[t]}" for nome, c, t in (("total", "valor", "vNF"), ("base ICMS", "baseIcms", "vBC"), ("ICMS", "valorIcms", "vICMS"), ("IPI", "valorIpi", "vIPI"))
+                       if abs(float(n.get(c) or 0) - v[t]) > 0.005] + ([] if v["chave"] and v["chave"] in (n.get("observacoes") or "") else ["chave da venda"])
+                log(f"fiscal pendente: {n.get('numero')} | {quem} | R$ {n.get('valor')} | situação {n.get('situacao')} | ICMS {n.get('valorIcms')} | IPI {n.get('valorIpi')} | {'; '.join(dif) or 'bate'}")
+                continue
+            n = canais.impostos_do_xml((await canais.olist_sem_pressa(f"/notas/{x['nota_id']}/xml")).get("xmlNfe") or "")
+        except CanalErro as e:
+            log(f"fiscal sem leitura: {x['nota_id']} | {quem} | {e}")
+            continue
+        dif = [f"{nome} {n[t]} x {v[t]}" for nome, t in (("total", "vNF"), ("base ICMS", "vBC"), ("ICMS", "vICMS"), ("IPI", "vIPI"), ("DIFAL", "vICMSUFDest"), ("PIS", "vPIS"), ("COFINS", "vCOFINS")) if n[t] != v[t]]
+        dif += [f"itens {n['itens']} x {v['itens']}"] if n["itens"] != v["itens"] else []
+        dif += [] if v["chave"] and n["refs"] == {v["chave"]} else ["chave da venda"]
+        log(f"fiscal: {n['numero']} | {quem} | R$ {n['vNF']} | {n['hora']} | status {n['status']} | ICMS {n['vICMS']} | IPI {n['vIPI']} | {'; '.join(dif)[:700] or 'bate'}")
+    log("fiscal: fim")
+
+
 async def ciclo_preparo() -> None:
     await asyncio.sleep(ESPERA_PREPARO)  # depois da primeira leitura dos canais e das notas já emitidas
     for vez in itertools.count():
         try:
             await preparar_notas()
             await emitir_lote()
+            if vez == 0:
+                await comparar_impostos()
             if vez % 12 == 0:
                 await relatar_fora()
         except Exception as e:  # noqa: BLE001
@@ -1772,6 +1800,10 @@ async def api_transmitir(req: Request):
     return await api_detalhe(req)
 
 
+# Nicolas, 29/12/2026: não autorizar na Sefaz. A nota fica pendente no Olist para ele conferir e transmitir por lá.
+TRANSMITIR = os.environ.get("TRANSMITIR_NOTAS") == "1"
+
+
 async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
     """Cria, confere e transmite. Devolve a nota como ficou; qualquer problema vira Recusa e fica anotado na emissão."""
     c = await nota_possivel(d)
@@ -1784,10 +1816,10 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
         raise Recusa(f"Este pedido já tem a nota de devolução {nd['numero']}.", 409)
     # uma emissão por devolução de cada vez; a que travou libera depois de 5 minutos
     vaga = await sql("INSERT INTO emissoes (devolucao_id, usuario_id, estado) VALUES (%s, %s, 'andamento') ON CONFLICT (devolucao_id) DO UPDATE "
-                     "SET estado='andamento', usuario_id=EXCLUDED.usuario_id, em=now() WHERE emissoes.estado NOT IN ('andamento', 'transmitida') "
+                     "SET estado='andamento', usuario_id=EXCLUDED.usuario_id, em=now() WHERE emissoes.estado NOT IN ('andamento', 'transmitida', 'pendente') "
                      "OR (emissoes.estado='andamento' AND emissoes.em < now() - interval '5 minutes') RETURNING nota_id", (d["id"], u["id"]), um=True)
     if not vaga:
-        raise Recusa("Esta nota já foi transmitida ou está sendo transmitida agora.", 409)
+        raise Recusa("Esta nota já foi criada ou está sendo criada agora.", 409)
 
     async def parar(estado: str, detalhe: str, codigo: int = 409):
         await sql("UPDATE emissoes SET estado=%s, detalhe=%s, em=now() WHERE devolucao_id=%s", (estado, detalhe, d["id"]))
@@ -1830,6 +1862,9 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
             fora = canais.diferencas(n, v, r)
             if fora:
                 await parar("conferir", f"A nota {n.get('numero')} foi criada, mas NÃO foi transmitida: ficou diferente do conferido em {', '.join(fora)}. Confira no Olist.")
+            if not TRANSMITIR:
+                await sql("UPDATE emissoes SET estado='pendente', detalhe='', em=now() WHERE devolucao_id=%s", (d["id"],))
+                return {"numero": str(n.get("numero") or ""), "situacao": str(n.get("situacao"))}
             t = await canais.transmitir(id_nota)
             await guardar(t)
         else:
@@ -1848,7 +1883,7 @@ async def emitir_nota(d: dict, u: dict, total: float, ciente: bool) -> dict:
 
 # Lote autorizado por Nicolas em 29/12/2026, com o contador de acordo: Shopee e Mercado Livre, pacote entregue até 21/12,
 # venda de no máximo 3 meses e sem nada mais a contestar. Só entra nota sem nenhum aviso. LOTE_MAXIMO = quantas emitir ao todo.
-LOTE_MAXIMO = 0  # parado por Nicolas em 29/12/2026: nada vai à Sefaz, ele confere antes
+LOTE_MAXIMO = 400
 PAUSA_LOTE = int(os.environ.get("PAUSA_LOTE", "12"))  # o limite de consultas do Olist é dividido com a expedição
 SEM_VEZ = "'O Olist não concluiu: erro 429%%'"  # o Olist pediu para esperar: a única falha que o lote tenta de novo sozinho
 LOTE_ENTREGUES = ("d.canal IN ('Shopee', 'Mercado Livre') AND d.etapa='chegou' AND d.tipo <> 'reclamacao' AND NOT d.manual "

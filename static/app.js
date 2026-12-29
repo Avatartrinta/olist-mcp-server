@@ -185,7 +185,7 @@ function comoFunciona() {
   if (localStorage.getItem('sem-passos')) return null;
   const caixa = h('section', { class: 'cartao como' }, h('div', { class: 'linha' }, h('h2', {}, 'Como funciona'), h('button', { class: 'elo', onclick: () => { localStorage.setItem('sem-passos', '1'); caixa.remove(); } }, 'Esconder')),
     h('ol', {}, [['Leia a etiqueta', 'Com a câmera, uma foto ou digitando. O app acha o pedido e o motivo.'], ['Confira e fotografe', 'Compare com a foto e a variação compradas e marque como o produto chegou.'],
-      ['Faça a nota e feche', 'Confira a nota de devolução, transmita e anote o resultado.']].map(([t, x], i) => h('li', {}, h('b', {}, String(i + 1)), h('span', {}, h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, x))))));
+      ['Faça a nota e feche', 'Confira a nota de devolução, crie no Olist e anote o resultado.']].map(([t, x], i) => h('li', {}, h('b', {}, String(i + 1)), h('span', {}, h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, x))))));
   return caixa;
 }
 function tabelaDeHoje(linhas) {
@@ -682,7 +682,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
     : h('p', { class: 'suave' }, c ? 'Ainda não há nota de devolução deste pedido no Olist.' : 'Aparece aqui depois da conferência.'));
   if (r.emissao?.detalhe) blocoNota.append(h('p', { class: 'nota urgente' }, r.emissao.detalhe));
   // a nota que este app criou e não chegou a transmitir pode ser retomada
-  if (c && c.estado !== 'vazio' && (!r.nota_devolucao || (r.emissao && r.emissao.estado !== 'transmitida'))) {
+  if (c && c.estado !== 'vazio' && (!r.nota_devolucao || (r.emissao && !['transmitida', 'pendente'].includes(r.emissao.estado)))) {
     const ver = h('button', { class: 'botao cheio', onclick: () => com(ver, 'Montando', async () => { blocoNota.replaceChildren(notaPreenchida(await api(`devolucoes/${d.id}/nota`), d.id, resultado)); }) }, 'Fazer nota de devolução');
     blocoNota.append(ver);
   }
@@ -746,18 +746,18 @@ function notaPreenchida(n, id, resultado) {
   const inicio = () => {
     const b = h('button', { class: 'botao cheio grande', onclick: () => {
       if (ciente && !ciente.checked) { avisar('Leia os avisos e marque que está de acordo.'); return; }
-      const sim = h('button', { class: 'botao cheio' }, 'Sim, transmitir'), nao = h('button', { class: 'botao', onclick: inicio }, 'Voltar');
+      const sim = h('button', { class: 'botao cheio' }, 'Sim, criar a nota'), nao = h('button', { class: 'botao', onclick: inicio }, 'Voltar');
       sim.onclick = async () => {
         nao.disabled = true;
-        await com(sim, 'Transmitindo', async () => {
+        await com(sim, 'Criando', async () => {
           let r;
           try { r = await api(`devolucoes/${id}/nota/transmitir`, { confirmo: true, total: n.total, ciente: !!ciente?.checked }); }
           catch (e) { acao.replaceChildren(h('p', { class: 'nota urgente', role: 'alert' }, e.message), h('button', { class: 'botao', onclick: () => telaDetalhe(id) }, 'Atualizar')); return; }
           desenharDetalhe(r, resultado); document.getElementById('nota').scrollIntoView(); avisar(`Nota ${r.nota_devolucao.numero}: ${r.nota_devolucao.situacao}.`);
         });
       };
-      acao.replaceChildren(h('div', { class: 'nota', role: 'alert' }, h('strong', {}, `Transmitir esta nota de ${reais(n.total)} à Sefaz?`), h('p', {}, 'Ela passa a valer na hora. Para desfazer, só cancelando no Olist.'), h('div', { class: 'linha', style: 'justify-content:flex-start' }, sim, nao)));
-    } }, 'Criar e transmitir a nota');
+      acao.replaceChildren(h('div', { class: 'nota', role: 'alert' }, h('strong', {}, `Criar esta nota de ${reais(n.total)} no Olist?`), h('p', {}, 'Ela fica pendente e nada vai à Sefaz. Confira e autorize pelo Olist.'), h('div', { class: 'linha', style: 'justify-content:flex-start' }, sim, nao)));
+    } }, 'Criar a nota pendente no Olist');
     acao.replaceChildren(b);
   };
   if (n.impede.length) acao.append(h('p', { class: 'nota urgente' }, 'Esta nota não pode ser feita pelo app: ' + n.impede.join(' ')));
