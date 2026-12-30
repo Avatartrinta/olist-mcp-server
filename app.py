@@ -152,6 +152,9 @@ CREATE TABLE IF NOT EXISTS reembolsos_amazon_canal (
   pedido text NOT NULL, em timestamptz NOT NULL, canal text NOT NULL, valor numeric(12,2) NOT NULL, debito numeric(12,2) NOT NULL,
   itens jsonb NOT NULL, PRIMARY KEY (pedido, em, canal));
 DROP TABLE IF EXISTS reembolsos_amazon;
+ALTER TABLE reembolsos_amazon_canal ADD COLUMN IF NOT EXISTS origem text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS amazon_avaliacoes (pedido text PRIMARY KEY, em date NOT NULL, estrelas int NOT NULL, texto text NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS amazon_saude (unica boolean PRIMARY KEY DEFAULT true, lida_em timestamptz NOT NULL, linhas jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS amazon_vendas (pedido text PRIMARY KEY, classic jsonb NOT NULL, lida_em timestamptz NOT NULL DEFAULT now());
 ALTER TABLE devolucoes ADD COLUMN IF NOT EXISTS comprado jsonb;
 CREATE TABLE IF NOT EXISTS vendas (
@@ -279,6 +282,61 @@ async def sincronizar_shopee() -> int:
             pagina += 1
         ini = fim
     await ler_contas_shopee()
+    return n
+
+
+async def ler_contas_tiktok() -> int:
+    """Quem pagou cada reembolso do TikTok, pelo extrato do pedido. Relê por um mês, como na Shopee."""
+    n = 0
+    for d in await sql("SELECT DISTINCT ON (pedido) id, pedido, reembolso_em FROM devolucoes WHERE canal=%s AND reembolso > 0 AND pedido <> '' AND "
+                       "(contas_em IS NULL OR (contas_em < now() - interval '1 day' AND reembolso_em > now() - interval '30 days')) ORDER BY pedido, id LIMIT 60", (canais.tiktok.nome,)):
+        r = await canais.talvez(canais.tiktok_get(f"/finance/202309/orders/{d['pedido']}/statement_transactions"))
+        if r is None:
+            continue
+        c = canais.contas_tiktok(r)
+        antiga = d["reembolso_em"] and d["reembolso_em"] < datetime.datetime.now(UTC) - datetime.timedelta(days=30)
+        # sem débito, o extrato pode só não ter fechado ainda: espera um mês antes de dizer que o TikTok pagou
+        await sql("UPDATE devolucoes SET pago_por=%s, compensado=CASE WHEN id=%s THEN %s ELSE 0 END, contas_em=now() WHERE canal=%s AND pedido=%s AND reembolso > 0",
+                  ("pliar" if c["debito"] else "canal" if antiga and r.get("statement_transactions") else "confirmar", d["id"], c["compensado"], canais.tiktok.nome, d["pedido"]))
+        n += 1
+    return n
+
+
+async def sincronizar_tiktok() -> int:
+    canal, n = canais.tiktok.nome, 0
+    desde = int(time.time()) - DIAS_HISTORICO * 86400
+    antes = {x["chave"]: x for x in await sql("SELECT chave, canal_em, completa FROM devolucoes WHERE canal=%s", (canal,))}
+    casos = await canais.buscar_tiktok("returns", "return_orders", desde)
+    # cancelamento comum não é devolução: entram só o pacote perdido ou danificado e o que espera resposta da Pliar
+    cancelados = await canais.buscar_tiktok("cancellations", "cancellations", desde)
+    casos += [canais.cancelamento_tiktok(x) for x in cancelados if "reason_package_" in (x.get("cancel_reason") or "")
+              or x.get("seller_next_action_response") or str(x["cancel_id"]) in antes]
+    novos = [x for x in casos if not (a := antes.get(str(x["return_id"]))) or not a["completa"] or a["canal_em"] != canais.ts(x["update_time"])]
+    pedidos = sorted({str(x["order_id"]) for x in novos})
+    vendidos = await canais.talvez(canais.itens_tiktok(pedidos)) if pedidos else {}
+    for x in novos:
+        registros, ok = [], True
+        if "cancel_id" not in x:
+            r = await canais.talvez(canais.tiktok_get(f"/return_refund/202309/returns/{x['return_id']}/records", {"locale": "pt-BR"}))
+            if r is None and str(x["return_id"]) in antes:
+                continue  # falha passageira não pode apagar o que já foi lido
+            registros, ok = sorted((r or {}).get("records") or [], key=lambda r: r.get("create_time") or 0), r is not None
+        d = canais.normaliza_tiktok(x, registros, (vendidos or {}).get(str(x["order_id"])) or [])
+        ident = await gravar(d, completa=ok and vendidos is not None)
+        await guardar_caso(ident, canais.caso_tiktok(x, d["etapa"], registros))
+        if registros:
+            await acompanhar(ident, canais.percurso_tiktok(registros))
+        n += 1
+    # o pacote que foi bipado deixa de ser só um reembolso
+    await sql("UPDATE devolucoes d SET tipo='devolucao' WHERE d.canal=%s AND d.tipo='reembolso' AND EXISTS (SELECT 1 FROM conferencias c WHERE c.devolucao_id=d.id)", (canal,))
+    await ler_contas_tiktok()
+    if n:
+        log("tiktok:", ", ".join(f"{x['tipo']}/{x['etapa']}={x['n']} (R$ {x['v']}, {x['s']} sem SKU)" for x in await sql(
+            "SELECT tipo, etapa, count(*) AS n, sum(reembolso) AS v, count(*) FILTER (WHERE itens->0->>'sku' = '') AS s FROM devolucoes WHERE canal=%s GROUP BY 1, 2 ORDER BY 1, 2", (canal,))))
+        log("tiktok, quem pagou:", ", ".join(f"{x['p']}={x['n']} (R$ {x['v']})" for x in await sql(
+            "SELECT pago_por AS p, count(*) AS n, sum(reembolso) AS v FROM devolucoes WHERE canal=%s AND reembolso > 0 GROUP BY 1 ORDER BY 1", (canal,))))
+        v = await sql("SELECT count(*) AS n, coalesce(sum(reembolso), 0) AS v FROM devolucoes WHERE canal=%s AND movimento=%s", (canal, canais.SEM_RESPOSTA), um=True)
+        log(f"tiktok, aprovados porque ninguém respondeu: {v['n']} (R$ {v['v']})")
     return n
 
 
@@ -437,6 +495,10 @@ async def sincronizar_amazon() -> int:
         except CanalErro as e:  # um relatório que falha não impede a leitura dos reembolsos
             log(nome, e)
             falha = e
+    try:
+        await ler_reclamacoes_amazon()
+    except (CanalErro, ValueError, KeyError, TypeError) as e:  # complemento: não segura o resto
+        log("amazon, reclamações:", type(e).__name__, str(e)[:200])
     agora = datetime.datetime.now(UTC)
     antes = await lido_ate("Amazon: reembolsos pelo imposto da venda")
     # relê uma semana: a Amazon pode demorar dias para lançar
@@ -450,15 +512,17 @@ async def sincronizar_amazon() -> int:
     await sql("DELETE FROM reembolsos_amazon_canal WHERE em >= %s AND pedido = ANY(%s)", (desde, [k[0] for k in achados]))
     for (pedido, em, canal), x in achados.items():
         if x["valor"] > 0:
-            await sql("INSERT INTO reembolsos_amazon_canal (pedido, em, canal, valor, debito, itens) VALUES (%s,%s,%s,%s,%s,%s) "
-                      "ON CONFLICT (pedido, em, canal) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens",
-                      (pedido, em, canal, x["valor"], x["debito"], Jsonb(x["itens"])))
+            await sql("INSERT INTO reembolsos_amazon_canal (pedido, em, canal, valor, debito, itens, origem) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                      "ON CONFLICT (pedido, em, canal) DO UPDATE SET valor=EXCLUDED.valor, debito=EXCLUDED.debito, itens=EXCLUDED.itens, origem=EXCLUDED.origem",
+                      (pedido, em, canal, x["valor"], x["debito"], Jsonb(x["itens"]), x["origem"]))
             n += 1
     if not antes:  # a primeira leitura guardava a primeira nota do pedido, que podia ser de outro canal: refaz essas linhas
         await sql("DELETE FROM devolucoes d WHERE d.canal LIKE 'Amazon%%' AND NOT d.manual AND d.etapa='reembolsada' AND d.nota->>'canal' <> d.canal " + SEM_USO)
     await marcar_lido("Amazon: reembolsos pelo imposto da venda", agora)
     await criar_reembolsadas()
     await aplicar_reembolsos()
+    log("amazon, garantias e contestações no extrato:", ", ".join(f"{x['origem']}={x['n']} (R$ {x['v']})" for x in await sql(
+        "SELECT origem, count(*) AS n, sum(valor) AS v FROM reembolsos_amazon_canal WHERE origem <> '' GROUP BY 1")) or "nenhuma")
     log("amazon por canal:", ", ".join(f"{x['canal']}={x['n']} ({x['r']} com reembolso, R$ {x['v']})" for x in await sql(
         "SELECT canal, count(*) AS n, count(*) FILTER (WHERE reembolso > 0) AS r, sum(reembolso) AS v FROM devolucoes WHERE canal LIKE 'Amazon%%' GROUP BY 1 ORDER BY 1")))
     log("amazon, pedidos de 22/11 a 20/12:", ", ".join(f"{x['canal']}={x['n']}" for x in await sql(
@@ -555,6 +619,37 @@ async def criar_reembolsadas() -> None:
         log(f"onsite no extrato e classic no olist: {len(duvida)}:", ", ".join(f"{x['pedido']} ({x['criada_em']:%d/%m} R$ {x['reembolso']})" for x in duvida[:25]))
     if diferem:
         log("amazon, canais diferentes entre extrato e olist:", diferem)
+
+
+async def ler_reclamacoes_amazon() -> None:
+    """O que a Amazon informa de reclamação: as avaliações do vendedor, com o pedido, e a contagem de garantias de A a Z e compras contestadas."""
+    nome = "Amazon: avaliações do vendedor"
+    r = await canais.relatorio_amazon(canais.RELATORIO_AVALIACOES, await lido_ate(nome), 90, canais.avaliacoes_amazon)
+    if r:
+        for x in r[1]:
+            await sql("INSERT INTO amazon_avaliacoes (pedido, em, estrelas, texto) VALUES (%(pedido)s, %(em)s, %(estrelas)s, %(texto)s) "
+                      "ON CONFLICT (pedido) DO UPDATE SET em=EXCLUDED.em, estrelas=EXCLUDED.estrelas, texto=EXCLUDED.texto", x)
+        # a que sumiu do relatório foi retirada pela Amazon ou pelo comprador
+        await sql("DELETE FROM amazon_avaliacoes WHERE em > current_date - 85 AND em < %s::date - 1 AND NOT pedido = ANY(%s)", (r[0], [x["pedido"] for x in r[1]]))
+        await marcar_lido(nome, r[0])
+    nome = "Amazon: saúde da conta"
+    r = await canais.relatorio_amazon(canais.RELATORIO_SAUDE, await lido_ate(nome), 0, canais.saude_amazon)
+    if r:
+        await sql("INSERT INTO amazon_saude (lida_em, linhas) VALUES (%s, %s) ON CONFLICT (unica) DO UPDATE SET lida_em=EXCLUDED.lida_em, linhas=EXCLUDED.linhas", (r[0], Jsonb(r[1])))
+        await marcar_lido(nome, r[0])
+        log("amazon, saúde da conta:", r[1])
+
+
+async def api_amazon(req: Request):
+    """Reclamações da Amazon: o que ela informa por aqui."""
+    await usuario(req)
+    return saida({"saude": await sql("SELECT lida_em, linhas FROM amazon_saude", um=True), "ligado": canais.amazon.configurado,
+                  "casos": await sql("SELECT a.pedido, a.em, a.canal, a.valor, a.origem, d.id FROM reembolsos_amazon_canal a LEFT JOIN LATERAL "
+                                     "(SELECT id FROM devolucoes d WHERE d.pedido=a.pedido AND d.canal LIKE 'Amazon%%' ORDER BY d.canal=a.canal DESC, d.id LIMIT 1) d ON true "
+                                     "WHERE a.origem <> '' ORDER BY a.em DESC LIMIT 100"),
+                  "avaliacoes": await sql("SELECT v.pedido, v.em, v.estrelas, v.texto, d.id, d.canal, d.reembolso FROM amazon_avaliacoes v LEFT JOIN LATERAL "
+                                          "(SELECT id, canal, reembolso FROM devolucoes d WHERE d.pedido=v.pedido ORDER BY d.id LIMIT 1) d ON true "
+                                          "WHERE v.estrelas <= 3 AND v.em > current_date - 90 ORDER BY v.em DESC LIMIT 100")})
 
 
 async def aplicar_reembolsos() -> None:
@@ -963,7 +1058,8 @@ NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em,
 JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id LEFT JOIN entradas en ON en.devolucao_id=d.id {NOTA_DEVOLUCAO}"
 ORDEM = {"sem_chegar": "d.prazo", "fase_encerrado": "d.criada_em DESC", "conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
          "contestando": "r.alterado_em", "erros": "coalesce(c.recebida_em, d.criada_em) DESC", "vencidas": "d.prazo DESC NULLS LAST", "vence_hoje": AGIR_ATE, "vence_3": AGIR_ATE, "vence_7": AGIR_ATE, "chegaram_hoje": "c.recebida_em DESC", "problema_mes": "c.recebida_em DESC", "todas": "d.criada_em DESC NULLS LAST"}
-COLUNAS = ("d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
+COLUNAS = (f"d.movimento = '{canais.SEM_RESPOSTA}' AS sem_resposta, "
+           "d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
            "d.afeta_reputacao, d.criada_em, d.itens, d.manual, d.tipo, d.caso, d.decisao, d.decidida_em, d.reembolso, d.reembolso_em, d.pago_por, d.compensado, d.compensar_ate, c.estado, c.recebida_em, u.nome AS conferida_por, "
            f"{REGISTRAR_ATE} AS registrar_ate, d.comprado->0->>'imagem' AS foto")
 
@@ -1013,7 +1109,7 @@ async def ligacoes() -> list[dict]:
     limite = datetime.datetime.now(UTC) - datetime.timedelta(hours=3)
     return [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
                 "parado": bool(por.get(c.nome, {}).get("ultimo_ok") and por[c.nome]["ultimo_ok"] < limite),
-                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.olist)]
+                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.olist)]
 
 
 SITUACOES_PERDIDA = {"conferir": "Falta conferir", "cobrar": "Cobrar do Mercado Livre", "pago": "Paga", "sem": "Sem direito"}
@@ -2616,7 +2712,7 @@ async def api_trex_feito(req: Request):
 
 async def saude(req: Request):
     await sql("SELECT 1")
-    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.amazon, canais.olist)}})
+    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.olist)}})
 
 
 async def pagina(req: Request):
@@ -2672,6 +2768,7 @@ async def vida(app):
     tarefas = [asyncio.create_task(ciclo(canais.shopee, sincronizar_shopee)),
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
+               asyncio.create_task(ciclo(canais.tiktok, sincronizar_tiktok)),
                asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()), asyncio.create_task(ciclo_preparo()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
@@ -2689,7 +2786,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/", pagina), Route("/saude", saude),
     Route("/api/entrar", api_entrar, methods=["POST"]), Route("/api/primeiro", api_primeiro, methods=["POST"]),
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
-    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/estoque", api_estoque, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
+    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/amazon", api_amazon), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/estoque", api_estoque, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/devolucoes/{id:int}/chegada", api_chegada, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),

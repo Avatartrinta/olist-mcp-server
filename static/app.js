@@ -101,7 +101,7 @@ function moldura(aba, ...conteudo) {
 function faixa() {
   const a = estado.alerta;
   if (!a?.n) return h('div', { id: 'faixa', hidden: true });
-  const onde = a.canais.map(c => c.startsWith('Amazon') ? 'na Amazon' : c === 'Mercado Livre' ? 'no Mercado Livre' : 'em ' + c);
+  const onde = a.canais.map(c => c.startsWith('Amazon') ? 'na Amazon' : c === 'Mercado Livre' ? 'no Mercado Livre' : c === 'TikTok Shop' ? 'no TikTok' : 'em ' + c);
   return h('button', { id: 'faixa', class: 'faixa', onclick: () => irLista('vence_hoje') }, h('span', {}, `${nDevolucoes(a.n)} ${a.n === 1 ? 'vence' : 'vencem'} hoje. Resolva ${[...new Set(onde)].join(' e ')}.`), h('b', {}, 'Ver'));
 }
 async function lerAlerta() {
@@ -136,6 +136,7 @@ function cartao(d, caso) {
     d.texto_comprador && h('span', { class: 'suave quebra' }, d.texto_comprador.length > 110 ? d.texto_comprador.slice(0, 110) + '…' : d.texto_comprador),
     caso !== true && d.registrar_ate && h('span', {}, etqRegistro(d.registrar_ate)),
     caso === true && linhaReembolso(d),
+    d.sem_resposta && h('span', { class: 'etq urgente' }, 'Aprovada sozinha: ninguém respondeu no prazo'),
     caso === true && d.contestacao && h('span', { class: 'suave' }, CONTESTOU[d.contestacao]),
     h('span', { class: 'suave quebra rodape' }, `${d.pedido || 'Sem pedido'} · ${caso === true && d.reembolso_em ? data(d.reembolso_em) : reais(d.valor)}`, d.conferida_por ? ` · ${d.conferida_por}, ${data(d.recebida_em)}` : '')));
 }
@@ -279,7 +280,7 @@ function chegada(d) {
     h('span', { class: 'linha' }, selo(d.canal), etq),
     h('span', { class: 'com-foto' }, it?.imagem && h('img', { src: it.imagem, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'texto' },
       h('span', { class: 'forte quebra curto' }, it ? `${it.quantidade}x ${it.nome}` : 'Produto não informado'), h('span', { class: 'suave quebra' }, `${d.pedido} · ${reais(d.valor)}`))),
-    d.etapa === 'caminho' && d.movimento && h('span', { class: 'suave quebra' }, `${data(d.movimento_em)}: ${d.movimento}`)),
+    d.etapa === 'caminho' && d.movimento && d.movimento_em && h('span', { class: 'suave quebra' }, `${data(d.movimento_em)}: ${d.movimento}`)),
     d.rastreio && h('div', { class: 'linha rastreio' }, h('span', { class: 'quebra' }, d.rastreio), copiar1));
 }
 async function telaChegadas(canal) {
@@ -349,7 +350,7 @@ async function telaLista(filtro, canal) {
 
 // ---------- reclamações e reembolsos ----------
 const visao = (rotulo, opcoes, atual) => h('div', { class: 'abas', role: 'group', 'aria-label': rotulo }, opcoes.map(([t, onde]) => h('button', { 'aria-pressed': String(onde === atual), onclick: () => { location.hash = onde; } }, t)));
-const visaoCasos = atual => visao('O que ver', [['Reclamações', 'casos'], ['Reembolsos', 'casos/reembolsos'], ['Perdidas no transporte', 'casos/perdidas']], atual);
+const visaoCasos = atual => visao('O que ver', [['Reclamações', 'casos'], ['Reembolsos', 'casos/reembolsos'], ['Perdidas no transporte', 'casos/perdidas'], ['Amazon', 'casos/amazon']], atual);
 const GRUPOS_CASO = [['responder', 'Precisa da Pliar', 'Responda no site do canal antes do prazo e anote aqui o que foi feito.', 'Nenhuma reclamação esperando a Pliar.'],
   ['analise', 'Em análise pelo canal', 'O canal está decidindo ou não pediu nada à Pliar. O produto não volta.', 'Nenhuma reclamação em análise.'],
   ['encerradas', 'Encerradas', 'Já decididas pelo canal, sem o produto voltar.', 'Nenhuma reclamação encerrada.']];
@@ -410,6 +411,30 @@ async function telaReembolsos() {
 
 // Vendas que o Mercado Livre perdeu no caminho: o app mostra o que vê no pedido, e a pessoa confere o pagamento.
 let grupoPerdidas = 'conferir';
+const CONTA_AMAZON = { NORMAL: 'Conta normal', AT_RISK: 'Conta em risco', DEACTIVATED: 'Conta desativada' };
+async function telaAmazon() {
+  const vez = ++estado.vez;
+  moldura('casos', h('h1', {}, 'Reclamações da Amazon'), visaoCasos('casos/amazon'), carregando());
+  let r;
+  try { r = await api('amazon'); } catch (e) { if (vez === estado.vez) moldura('casos', h('p', { class: 'nota urgente' }, e.message)); return; }
+  if (vez !== estado.vez) return;
+  const pct = v => (v * 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 }) + '%', linhas = r.saude?.linhas || [], conta = linhas[0]?.conta;
+  const pedido = x => x.id ? h('a', { class: 'elo', href: '#devolucao/' + x.id }, 'Ver a ficha ', x.pedido) : h('span', { class: 'suave' }, x.pedido);
+  moldura('casos', h('h1', {}, 'Reclamações da Amazon'), visaoCasos('casos/amazon'),
+    !linhas.length ? h('p', { class: 'nota' }, r.ligado ? 'Ainda lendo a saúde da conta. A Amazon prepara esse relatório uma vez por dia.' : 'A Amazon ainda não está ligada.') : [
+      conta && conta !== 'NORMAL' && h('p', { class: 'nota urgente' }, `${CONTA_AMAZON[conta] || 'Situação da conta: ' + conta}. Veja o motivo em Saúde da conta, no Seller Central.`),
+      h('div', { class: 'quadros' }, linhas.map(l => h('div', { class: 'cartao numero-grande' + (l.taxa > l.limite ? ' alerta' : '') }, h('strong', {}, pct(l.taxa)), h('span', { class: 'forte' }, l.nome),
+        h('span', {}, `${l.com_defeito} de ${l.pedidos} pedidos com problema. O limite da Amazon é ${pct(l.limite)}.`),
+        h('span', { class: 'suave' }, `Garantia de A a Z: ${l.garantia} · Compra contestada no cartão: ${l.cartao} · Avaliação negativa: ${l.negativas}`)))),
+      h('p', { class: 'suave' }, `Pedidos de ${diaMes(linhas[0].de)} a ${diaMes(linhas[0].ate)}, lido em ${hora(r.saude.lida_em)}. A Amazon só informa a quantidade de garantias abertas, não os pedidos nem o prazo: para responder, abra o Seller Central.`)],
+    h('h2', { style: 'margin-top:1.8rem' }, 'Garantias e compras contestadas que viraram reembolso'),
+    r.casos.length ? h('ul', { class: 'lista' }, r.casos.map(x => h('li', { class: 'cartao perdida' }, h('div', { class: 'linha' }, h('span', { class: 'etq atencao' }, x.origem), h('strong', {}, reais(x.valor))), h('span', { class: 'suave' }, `${x.canal}, ${data(x.em)}`), pedido(x))))
+      : h('p', { class: 'vazio' }, 'Nenhuma no extrato lido.'),
+    h('h2', { style: 'margin-top:1.8rem' }, 'Avaliações ruins'), h('p', { class: 'suave' }, 'Até 3 estrelas, nos últimos 90 dias. As de 1 e 2 estrelas contam na taxa acima.'),
+    r.avaliacoes.length ? h('ul', { class: 'lista' }, r.avaliacoes.map(x => h('li', { class: 'cartao perdida' }, h('div', { class: 'linha' }, h('span', { class: 'etq atencao' }, x.estrelas === 1 ? '1 estrela' : x.estrelas + ' estrelas'), h('span', { class: 'suave' }, diaMes(x.em))),
+      h('span', { class: 'quebra' }, x.texto || 'Sem comentário.'), Number(x.reembolso) > 0 && h('span', { class: 'forte' }, `Já reembolsado: ${reais(x.reembolso)}`), pedido(x))))
+      : h('p', { class: 'vazio' }, 'Nenhuma avaliação ruim.'));
+}
 async function telaPerdidas(pronto) {
   const vez = ++estado.vez;
   if (!pronto) moldura('casos', carregando());
@@ -957,7 +982,7 @@ async function telaTaxa() {
     faltam.length > 0 && h('p', { class: 'nota' }, `Ainda sem as vendas de ${faltam.join(' e ')}. A taxa desses produtos aparece quando a leitura terminar.`),
     h('div', { class: 'numeros' }, [[String(r.devolvidas), 'Unidades devolvidas', `Últimos ${r.dias} dias`], [r.vendidas ? r.vendidas.toLocaleString('pt-BR') : 'Lendo', 'Unidades vendidas', 'Sem as canceladas antes do envio'], [r.vendidas ? pct(100 * r.devolvidas / r.vendidas) : 'Lendo', 'Taxa geral', 'Devolvidas a cada 100 vendidas']]
       .map(([v, t, a]) => h('div', { class: 'cartao numero-grande' }, h('strong', {}, v), h('span', { class: 'forte' }, t), h('span', { class: 'suave' }, a)))),
-    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Divide as unidades devolvidas nos últimos ${r.dias} dias pelas vendidas no mesmo período. A devolução pode ser de uma venda mais antiga, então a taxa pode passar de 100%. Na Amazon, conta o reembolso, porque ela não lista as devoluções do Onsite. TikTok e Shein não entram.`)),
+    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Divide as unidades devolvidas nos últimos ${r.dias} dias pelas vendidas no mesmo período. A devolução pode ser de uma venda mais antiga, então a taxa pode passar de 100%. Na Amazon, conta o reembolso, porque ela não lista as devoluções do Onsite. As vendas do TikTok e da Shein ainda não são lidas, então os dois não entram.`)),
     ordens, r.produtos.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje taxa' }, h('thead', {}, h('tr', {}, ['Produto', 'Devolvidas', 'Vendidas', 'Taxa', 'Motivo mais comum'].map(t => h('th', { scope: 'col' }, t)))), corpo)) : h('p', { class: 'vazio' }, 'Nenhuma devolução no período.'));
 }
 
@@ -1075,7 +1100,7 @@ function irPara() {
   if (t === 'devolucao' && /^\d+$/.test(id)) telaDetalhe(id);
   else if (t === 'fotos') telaFotos();
   else if (t === 'dados') id === 'graficos' ? telaDados() : id === 'produtos' ? telaTaxa() : id === 'erros' ? telaErros() : id === 'custos' ? telaCustos() : telaRelatorio();
-  else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : id === 'perdidas' ? telaPerdidas() : telaReclamacoes();
+  else if (t === 'casos') id === 'reembolsos' ? telaReembolsos() : id === 'perdidas' ? telaPerdidas() : id === 'amazon' ? telaAmazon() : telaReclamacoes();
   else if (t === 'notas') telaNotas(decodeURIComponent(id || ''));
   else if (t === 'conta') telaConta();
   else if (t === 'receber') telaReceber();

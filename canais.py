@@ -124,6 +124,10 @@ amazon = ClienteMCP("Amazon", os.environ.get("AMAZON_MCP_URL", "https://sp-api-m
                     os.environ.get("AMAZON_MCP_TOKEN", ""))
 
 
+tiktok = ClienteMCP("TikTok Shop", os.environ.get("TIKTOK_MCP_URL", "https://tiktokshop-mcp-production.up.railway.app/mcp"),
+                    os.environ.get("TIKTOK_MCP_TOKEN", ""))
+
+
 async def shopee_get(caminho: str, params: dict) -> dict:
     d = await shopee.ferramenta("chamar_api", {"path": caminho, "metodo": "GET", "params": params})
     if d.get("error"):
@@ -174,6 +178,54 @@ async def amazon_get(caminho: str, params: dict) -> dict:
     return d.get("payload") or d
 
 
+async def tiktok_get(caminho: str, params: dict | None = None, filtro: dict | None = None) -> dict:
+    """Leitura no TikTok. As buscas dele são POST com o filtro no corpo, mas nada é alterado."""
+    if filtro is not None and not caminho.endswith("/search"):
+        raise CanalErro("o app só lê o TikTok")
+    d = await tiktok.ferramenta("chamar_api", {"method": "GET" if filtro is None else "POST", "path": caminho, "query": params or {},
+                                               **({} if filtro is None else {"body": filtro})})
+    if not isinstance(d, dict) or d.get("code") != 0:
+        raise CanalErro(f"o TikTok recusou {caminho.split('/')[-1]}: {str(d.get('message') if isinstance(d, dict) else d)[:150]}")
+    return d.get("data") or {}
+
+
+async def buscar_tiktok(tipo: str, lista: str, desde: int) -> list[dict]:
+    """Todas as devoluções (returns) ou cancelamentos (cancellations) criados desde a data."""
+    achados, pagina = [], ""
+    for _ in range(100):
+        d = await tiktok_get(f"/return_refund/202309/{tipo}/search", {"page_size": 50, "sort_field": "create_time", "sort_order": "DESC",
+                                                                      **({"page_token": pagina} if pagina else {})}, {"create_time_ge": desde})
+        novos = d.get(lista) or []
+        achados += novos
+        pagina = d.get("next_page_token") or ""
+        if not pagina or len(novos) < 50:  # vem marcador mesmo na última página
+            return achados
+    raise CanalErro("lista do TikTok longa demais")
+
+
+async def itens_tiktok(pedidos: list[str]) -> dict[str, list[dict]]:
+    """Produtos vendidos em cada pedido, com o SKU da Pliar. Os dados do comprador são descartados."""
+    achados = {}
+    for i in range(0, len(pedidos), 20):
+        d = await tiktok_get("/order/202309/orders", {"ids": ",".join(pedidos[i:i + 20])})
+        for o in d.get("orders") or []:
+            achados[str(o["id"])] = [{"sku_id": str(x.get("sku_id") or ""), "sku": x.get("seller_sku") or "", "nome": x.get("product_name") or "",
+                                      "variacao": x.get("sku_name") or "", "imagem": x.get("sku_image") or None} for x in o.get("line_items") or []]
+    return achados
+
+
+def juntar_unidades(linhas: list[dict]) -> list[dict]:
+    """O TikTok manda uma linha por unidade."""
+    juntas: dict[tuple, dict] = {}
+    for x in linhas:
+        k = (x["sku"], x["nome"], x.get("variacao"))
+        if k in juntas:
+            juntas[k]["quantidade"] += 1
+        else:
+            juntas[k] = {**x, "quantidade": 1}
+    return list(juntas.values())
+
+
 MARKETPLACE_BR = "A2Q3Y263D00KWC"
 AMAZON_PEDIDO = re.compile(r"70\d-\d{7}-\d{7}")
 
@@ -210,6 +262,8 @@ async def comprado(canal: str, pedido: str) -> list[dict]:
         return [{"sku": i.get("model_sku") or i.get("item_sku") or "", "nome": i.get("item_name") or "", "variacao": i.get("model_name") or "",
                  "quantidade": i.get("model_quantity_purchased") or 1, "imagem": ((i.get("image_info") or {}).get("image_url") or "").removesuffix("_tn") or None}
                 for o in d.get("order_list") or [] for i in o.get("item_list") or []]
+    if canal == tiktok.nome:
+        return [{k: x[k] for k in ("sku", "nome", "variacao", "quantidade", "imagem")} for x in juntar_unidades((await itens_tiktok([pedido])).get(pedido) or [])]
     if canal.startswith("Amazon") and AMAZON_PEDIDO.fullmatch(pedido):
         return [{"sku": i["sku"], "nome": i["nome"], "variacao": "", "quantidade": i["quantidade"], "imagem": await talvez(foto_amazon(i["asin"]))}
                 for i in await anuncios_do_pedido(pedido)]
@@ -297,6 +351,9 @@ async def perdidas_ml(inicio: datetime.date) -> list[dict]:
     return achadas
 
 
+ORIGEM_AMAZON = {"RefundEventList": "", "GuaranteeClaimEventList": "Garantia de A a Z", "ChargebackEventList": "Compra contestada no cartão"}
+
+
 async def reembolsos_amazon(desde: datetime.datetime) -> list[dict]:
     """Reembolsos lançados no extrato desde a data."""
     for tamanho in (100, 30, 10):
@@ -314,10 +371,10 @@ async def _reembolsos_amazon(desde: datetime.datetime, tamanho: int) -> list[dic
     for _ in range(2000):
         d = await amazon_get("/finances/v0/financialEvents", params)
         eventos = d.get("FinancialEvents") or {}
-        for lista in ("RefundEventList", "GuaranteeClaimEventList", "ChargebackEventList"):
+        for lista in ORIGEM_AMAZON:
             for ev in eventos.get(lista) or []:
                 if ev.get("AmazonOrderId") and ev.get("PostedDate"):
-                    achados.append(ev)
+                    achados.append({**ev, "origem": ORIGEM_AMAZON[lista]})
         if not d.get("NextToken"):
             return achados
         params = {"NextToken": d["NextToken"], "MaxResultsPerPage": str(tamanho)}
@@ -354,7 +411,8 @@ def somar_reembolso(achados: dict, ev: dict, classic=()) -> None:
         return sum(float((x.get(campo) or {}).get("CurrencyAmount") or 0) for x in linhas or [])
     for i in ev.get("ShipmentItemAdjustmentList") or []:
         # um mesmo pedido pode misturar Onsite e Classic
-        r = achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"], canal_do_reembolso(ev, i, classic)), {"valor": 0.0, "debito": 0.0, "itens": {}})
+        r = achados.setdefault((ev["AmazonOrderId"], ev["PostedDate"], canal_do_reembolso(ev, i, classic)), {"valor": 0.0, "debito": 0.0, "itens": {}, "origem": ""})
+        r["origem"] = ev.get("origem") or r["origem"]
         voltou = -soma(i.get("ItemChargeAdjustmentList"), "ChargeAmount") - soma(i.get("PromotionAdjustmentList"), "PromotionAmount")
         r["valor"] = round(r["valor"] + voltou, 2)
         r["debito"] = round(r["debito"] + voltou - soma(i.get("ItemFeeAdjustmentList"), "FeeAmount"), 2)
@@ -363,21 +421,23 @@ def somar_reembolso(achados: dict, ev: dict, classic=()) -> None:
 
 
 RELATORIO_CLASSIC = "GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA"
+RELATORIO_AVALIACOES, RELATORIO_SAUDE = "GET_SELLER_FEEDBACK_DATA", "GET_V2_SELLER_PERFORMANCE_REPORT"
 RELATORIO_PROPRIO = "GET_FLAT_FILE_RETURNS_DATA_BY_RETURN_DATE"
 
 
-async def relatorio_amazon(tipo: str, depois_de: datetime.datetime | None, dias: int) -> tuple[datetime.datetime, list[dict]] | None:
-    """Relatório pronto mais novo que ainda não foi lido. Se nenhum foi pedido hoje, pede um, que fica para a próxima leitura."""
+async def relatorio_amazon(tipo: str, depois_de: datetime.datetime | None, dias: int, ler=None) -> tuple[datetime.datetime, list[dict]] | None:
+    """Relatório pronto mais novo que ainda não foi lido. Se nenhum foi pedido hoje, pede um, que fica para a próxima leitura.
+    dias = 0 para o relatório que é um retrato do momento e não tem período."""
     agora = datetime.datetime.now(UTC)
     r = await amazon.ferramenta("listar_relatorios", {"tipos": [tipo]})
     if not isinstance(r, dict) or not isinstance(r.get("reports"), list):
         raise CanalErro("a Amazon não devolveu a lista de relatórios")
     # só servem os que cobrem o último mês; alguém pode ter pedido um menor
-    pedidos = sorted((x for x in r["reports"] if ts(x["dataEndTime"]) - ts(x["dataStartTime"]) >= datetime.timedelta(days=28)),
+    pedidos = sorted((x for x in r["reports"] if ts(x["dataEndTime"]) - ts(x["dataStartTime"]) >= datetime.timedelta(days=min(dias, 28))),
                      key=lambda x: x["createdTime"], reverse=True)
     if not pedidos or ts(pedidos[0]["createdTime"]) < agora - datetime.timedelta(hours=20):
-        await amazon.ferramenta("criar_relatorio", {"tipo": tipo, "data_inicio": (agora - datetime.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                                    "data_fim": agora.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        await amazon.ferramenta("criar_relatorio", {"tipo": tipo, **({"data_inicio": (agora - datetime.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                                      "data_fim": agora.strftime("%Y-%m-%dT%H:%M:%SZ")} if dias else {})})
     pronto = next((x for x in pedidos if x.get("processingStatus") == "DONE" and x.get("reportDocumentId")), None)
     if not pronto or (depois_de and ts(pronto["createdTime"]) <= depois_de):
         return None
@@ -388,7 +448,7 @@ async def relatorio_amazon(tipo: str, depois_de: datetime.datetime | None, dias:
         raise CanalErro(f"relatório não baixou ({type(e).__name__})") from e
     if a.status_code != 200:
         raise CanalErro(f"relatório não baixou ({a.status_code})")
-    return ts(pronto["createdTime"]), linhas_amazon(gzip.decompress(a.content) if d.get("compressionAlgorithm") == "GZIP" else a.content)
+    return ts(pronto["createdTime"]), (ler or linhas_amazon)(gzip.decompress(a.content) if d.get("compressionAlgorithm") == "GZIP" else a.content)
 
 
 def linhas_amazon(bruto: bytes) -> list[dict]:
@@ -397,6 +457,32 @@ def linhas_amazon(bruto: bytes) -> list[dict]:
     except UnicodeDecodeError:
         texto = bruto.decode("cp1252", "replace")
     return [{k: (v or "").strip() for k, v in linha.items() if k} for linha in csv.DictReader(io.StringIO(texto, newline=""), delimiter="\t", quoting=csv.QUOTE_NONE)]
+
+
+def avaliacoes_amazon(bruto: bytes) -> list[dict]:
+    """Avaliações do vendedor. O cabeçalho vem no idioma da conta, então vale a ordem das colunas; o e-mail fica de fora."""
+    achadas = []
+    for linha in linhas_amazon(bruto):
+        v = list(linha.values())
+        m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", v[0]) if len(v) >= 5 else None
+        if m and v[1].isdigit() and AMAZON_PEDIDO.fullmatch(v[4]):
+            achadas.append({"em": datetime.date(int(m[3]) + (2000 if len(m[3]) == 2 else 0), int(m[2]), int(m[1])), "estrelas": int(v[1]), "texto": v[2], "pedido": v[4]})
+    return achadas
+
+
+def saude_amazon(bruto: bytes) -> list[dict]:
+    """Situação da conta e pedidos com defeito (garantia de A a Z, compra contestada no cartão e avaliação negativa). Só a contagem: a Amazon não diz os pedidos."""
+    d = json.loads(bruto.decode("utf-8-sig"))
+    conta = next((x.get("status") for x in d.get("accountStatuses") or [] if x.get("marketplaceId") == MARKETPLACE_BR), "")
+    m = next((x for x in d.get("performanceMetrics") or [] if x.get("marketplaceId") == MARKETPLACE_BR), {})
+    linhas = []
+    for tipo, nome in (("mfn", "Envio próprio"), ("afn", "FBA (Onsite e Classic)")):
+        x = (m.get("orderDefectRate") or {}).get(tipo)
+        if x:
+            linhas.append({"nome": nome, "conta": conta, "garantia": x["claims"]["count"], "cartao": x["chargebacks"]["count"], "negativas": x["negativeFeedback"]["count"],
+                           "com_defeito": x["orderWithDefects"]["count"], "pedidos": x["orderCount"], "taxa": x["rate"], "limite": x["targetValue"],
+                           "de": x["reportingDateRange"]["reportingDateFrom"][:10], "ate": x["reportingDateRange"]["reportingDateTo"][:10]})
+    return linhas
 
 
 MESES = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
@@ -444,6 +530,95 @@ MOTIVO_ML = {
     "PDD9952": ("faltando", "Faltam peças ou acessórios"),
     "PDD9947": ("avariado", "Embalagem danificada"),
 }
+
+
+# o TikTok escreve o motivo com o momento do pedido na frente: ecom_order_delivered_refund_reason_missing_product
+MOTIVO_TIKTOK = (
+    ("package_lost", ("nao_recebido", "Pacote perdido no transporte")), ("package_dam", ("avariado", "Pacote danificado no transporte")),
+    ("package_", ("nao_recebido", "Pacote não entregue")),
+    ("missing", ("faltando", "Item ou peça faltando")), ("wrong", ("errado", "Recebeu item errado")),
+    ("not_match", ("errado", "Diferente do anúncio")), ("damaged", ("avariado", "Chegou avariado")), ("defective", ("defeito", "Produto com defeito")),
+    ("not_received", ("nao_recebido", "Não recebeu o pedido")), ("not_arrive", ("nao_recebido", "Chegou atrasado")), ("too_late", ("nao_recebido", "Chegou atrasado")),
+    ("no_need", ("arrependimento", "Arrependimento")), ("no_longer_needed", ("arrependimento", "Arrependimento")), ("mistake", ("arrependimento", "Comprou errado")),
+)
+
+
+def motivo_tiktok(codigo: str, texto: str) -> tuple[str, str]:
+    fim = codigo.split("reason_")[-1]
+    return next((m for parte, m in MOTIVO_TIKTOK if parte in fim), ("outro", texto or "Outro motivo"))
+
+
+def total_tiktok(x: dict) -> float:
+    return float((x.get("refund_amount") or {}).get("refund_total") or 0)
+
+
+def normaliza_tiktok(x: dict, registros: list[dict], vendidos: list[dict]) -> dict:
+    """Devolução ou reembolso do TikTok. registros = histórico do caso; vendidos = itens do pedido, de onde vem o SKU."""
+    situacao, volta = x.get("return_status") or "", x.get("return_type") != "REFUND"
+    grupo, motivo = motivo_tiktok(x.get("return_reason") or "", x.get("return_reason_text") or "")
+    rastreio, acoes = x.get("return_tracking_number") or "", x.get("seller_next_action_response") or []
+    prazo = min((ts(a["deadline"]) for a in acoes if a.get("deadline")), default=None)
+    if "CANCEL" in situacao or "REJECT" in situacao and not acoes:
+        etapa, prazo = "sem_retorno", None
+    elif "COMPLETE" in situacao or "SUCCESS" in situacao:
+        # o TikTok só diz que o pacote foi entregue quando o prazo de conferir vence sem resposta
+        entregue = any("DELIVERED" in (r.get("event") or "") for r in registros)
+        etapa, prazo = "chegou" if entregue else "reembolsada" if volta and rastreio else "sem_retorno", None
+    elif volta and ("SHIP" in situacao or rastreio):
+        etapa = "caminho"
+    elif acoes:
+        etapa = "responder"
+    else:
+        etapa, prazo = "analise", None
+    sku = {i["sku_id"]: i["sku"] for i in vendidos}
+    pedido = str(x.get("order_id") or "")
+    fotos = [i["url"] for r in registros if r.get("role") == "BUYER" for i in r.get("images") or [] if str(i.get("url")).startswith("https://")]
+    return {
+        "canal": tiktok.nome, "chave": str(x["return_id"]), "pedido": pedido, "codigos": [c for c in (rastreio.upper(), str(x["return_id"]), pedido) if c],
+        "rastreio": rastreio, "grupo_motivo": grupo, "motivo": motivo,
+        "texto_comprador": " / ".join(dict.fromkeys(r["note"].strip() for r in registros if r.get("role") == "BUYER" and (r.get("note") or "").strip())),
+        "situacao_canal": situacao, "etapa": etapa, "valor": total_tiktok(x), "prazo": prazo, "afeta_reputacao": None,
+        "criada_em": ts(x.get("create_time")), "canal_em": ts(x.get("update_time")), "fotos_comprador": list(dict.fromkeys(fotos)),
+        "itens": [{k: i[k] for k in ("nome", "sku", "quantidade", "imagem")} for i in juntar_unidades(
+            [{"nome": " ".join(p for p in (i.get("product_name"), "" if i.get("sku_name") in (None, "Padrão") else f"({i['sku_name']})") if p),
+              "sku": sku.get(str(i.get("sku_id")), ""), "imagem": (i.get("product_image") or {}).get("url")} for i in x.get("return_line_items") or []])],
+    }
+
+
+def caso_tiktok(x: dict, etapa: str, registros: list[dict]) -> dict:
+    situacao = x.get("return_status") or x.get("cancel_status") or ""
+    pago = "COMPLETE" in situacao or "SUCCESS" in situacao
+    fim = pago or etapa == "sem_retorno"
+    volta = x.get("return_type") not in (None, "REFUND") and not (pago and etapa == "sem_retorno")
+    return {"tipo": "reembolso" if etapa == "reembolsada" else "devolucao" if volta else "reclamacao",
+            "caso": "encerrado" if fim else "aberto", "decisao": "comprador" if pago else "sem" if fim else "",
+            "decidida_em": ts(x.get("update_time")) if fim else None,
+            # no reembolso rápido o comprador recebe assim que posta, com o caso ainda aberto
+            "reembolso": total_tiktok(x) if pago or any(r.get("event") == "REFUND_SUCCESS" for r in registros) else 0}
+
+
+def cancelamento_tiktok(x: dict) -> dict:
+    """Cancelamento com a mesma cara da devolução, para usar o mesmo caminho."""
+    return {**x, "return_id": x["cancel_id"], "return_type": "REFUND", "return_status": x.get("cancel_status"), "return_reason": x.get("cancel_reason"),
+            "return_reason_text": x.get("cancel_reason_text"), "return_line_items": x.get("cancel_line_items")}
+
+
+SEM_RESPOSTA = "Reembolso aprovado sozinho: ninguém respondeu no prazo"
+
+
+def percurso_tiktok(registros: list[dict]) -> dict:
+    ultimo = registros[-1] if registros else {}
+    vencido = any("APPLICATION_TIMEOUT" in (r.get("event") or "") for r in registros)
+    # sem data de movimento: o TikTok não informa os passos do transporte, e o app acharia que o pacote está parado
+    return {"postada_em": next((ts(r["create_time"]) for r in registros if r.get("event") == "BUYER_SHIPPED"), None), "previsao": None, "entregue_em": None,
+            "movimento_em": None, "movimento": SEM_RESPOSTA if vencido else ultimo.get("description") or ""}
+
+
+def contas_tiktok(extrato: dict) -> dict:
+    """Quanto da venda foi desfeito para a Pliar e quanto o TikTok ajustou a favor dela."""
+    linhas = extrato.get("statement_transactions") or []
+    return {"debito": round(-sum(min(0.0, float(t.get("gross_sales_refund_amount") or 0)) for t in linhas), 2),
+            "compensado": round(sum(max(0.0, float(t.get("adjustment_amount") or 0)) for t in linhas), 2)}
 
 
 def ts(v) -> datetime.datetime | None:
