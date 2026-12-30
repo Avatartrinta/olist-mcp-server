@@ -128,6 +128,10 @@ tiktok = ClienteMCP("TikTok Shop", os.environ.get("TIKTOK_MCP_URL", "https://tik
                     os.environ.get("TIKTOK_MCP_TOKEN", ""))
 
 
+shein = ClienteMCP("Shein", os.environ.get("SHEIN_MCP_URL", "https://shein-mcp-production.up.railway.app/mcp"),
+                   os.environ.get("SHEIN_MCP_TOKEN", ""))
+
+
 async def shopee_get(caminho: str, params: dict) -> dict:
     d = await shopee.ferramenta("chamar_api", {"path": caminho, "metodo": "GET", "params": params})
     if d.get("error"):
@@ -212,6 +216,48 @@ async def itens_tiktok(pedidos: list[str]) -> dict[str, list[dict]]:
             achados[str(o["id"])] = [{"sku_id": str(x.get("sku_id") or ""), "sku": x.get("seller_sku") or "", "nome": x.get("product_name") or "",
                                       "variacao": x.get("sku_name") or "", "imagem": x.get("sku_image") or None} for x in o.get("line_items") or []]
     return achados
+
+
+LEITURAS_SHEIN = {"/open-api/after-sales-order/list", "/open-api/after-sales-order/details", "/open-api/return-order/details"}
+PEQUIM = datetime.timezone(datetime.timedelta(hours=8))  # a Shein recebe e devolve os horários em UTC+8
+
+
+async def shein_ler(caminho: str, corpo: dict) -> dict | list:
+    if caminho not in LEITURAS_SHEIN:
+        raise CanalErro("o app só lê a Shein")
+    d = await shein.ferramenta("chamar_api", {"path": caminho, "metodo": "POST", "body": corpo})
+    if not isinstance(d, dict) or str(d.get("code")) != "0":
+        raise CanalErro(f"a Shein recusou {caminho.split('/')[-2]}: {str(d.get('msg') if isinstance(d, dict) else d)[:150]}")
+    return d.get("info") or {}
+
+
+async def casos_shein(desde: datetime.datetime, atualizados: bool) -> dict[str, datetime.datetime]:
+    """Número e última mudança dos pedidos de pós-venda. A Shein aceita no máximo 48 horas por consulta."""
+    achados, ini, agora = {}, desde, datetime.datetime.now(UTC)
+    while ini < agora:
+        fim = min(ini + datetime.timedelta(hours=47), agora)
+        for pagina in range(1, 50):
+            d = await shein_ler("/open-api/after-sales-order/list", {
+                "queryType": 2 if atualizados else 1, "startTime": ini.astimezone(PEQUIM).strftime("%Y-%m-%d %H:%M:%S"),
+                "endTime": fim.astimezone(PEQUIM).strftime("%Y-%m-%d %H:%M:%S"), "page": pagina, "pageSize": 30})
+            novos = d.get("list") or []
+            achados.update({x["aftersalesOrderNo"]: hora_shein(x.get("updateTime")) for x in novos})
+            if len(novos) < 30:
+                break
+        ini = fim
+        await asyncio.sleep(PAUSA_ML)
+    return achados
+
+
+async def detalhes_shein(casos: list[str]) -> tuple[list[dict], dict[str, dict]]:
+    """Pós-venda e, quando o produto volta, a devolução dele."""
+    achados, devolucoes = [], {}
+    for i in range(0, len(casos), 10):
+        achados += await shein_ler("/open-api/after-sales-order/details", {"aftersalesOrderNos": casos[i:i + 10]}) or []
+    numeros = [x["returnOrderNo"] for x in achados if x.get("returnOrderNo")]
+    for i in range(0, len(numeros), 30):
+        devolucoes.update({x["returnOrderNo"]: x for x in await shein_ler("/open-api/return-order/details", {"returnOrderNoList": numeros[i:i + 30]}) or []})
+    return achados, devolucoes
 
 
 def juntar_unidades(linhas: list[dict]) -> list[dict]:
@@ -532,6 +578,75 @@ MOTIVO_ML = {
 }
 
 
+def hora_shein(v: str | None) -> datetime.datetime | None:
+    return datetime.datetime.fromisoformat(v.replace(" ", "T")).replace(tzinfo=PEQUIM) if v else None
+
+
+# a Shein manda o motivo em inglês por extenso; a ordem importa
+MOTIVO_SHEIN = (
+    ("missing", ("faltando", "Item ou peça faltando")), ("not received", ("nao_recebido", "Não recebeu o pedido")), ("lost", ("nao_recebido", "Pacote perdido no transporte")),
+    ("not match", ("errado", "Diferente do anúncio")), ("wrong", ("errado", "Recebeu item errado")), ("damaged packag", ("avariado", "Embalagem danificada")),
+    ("damage", ("avariado", "Chegou avariado")), ("broken", ("avariado", "Chegou avariado")), ("quality", ("defeito", "Produto com defeito")), ("defect", ("defeito", "Produto com defeito")),
+    ("late", ("nao_recebido", "Chegou atrasado")), ("size", ("arrependimento", "Não serviu")), ("fit", ("arrependimento", "Não serviu")), ("need", ("arrependimento", "Arrependimento")),
+    ("like", ("arrependimento", "Arrependimento")), ("mind", ("arrependimento", "Arrependimento")), ("want", ("arrependimento", "Arrependimento")),
+)
+ETAPA_SHEIN = {1: "responder", 14: "responder", 15: "responder", 2: "analise", 3: "analise", 7: "analise", 10: "analise", 16: "analise",
+               4: "caminho", 5: "caminho", 8: "caminho", 6: "chegou", 11: "sem_retorno", 13: "sem_retorno"}
+
+
+def normaliza_shein(x: dict, dev: dict) -> dict:
+    """Pós-venda da Shein. dev = a devolução ligada a ele, vazia quando é só reembolso."""
+    situacao, volta = x.get("aftersalesOrderSubStatus"), bool(x.get("returnOrderNo"))
+    envios = x.get("returnLogisticsInfo") or []
+    codigos = [str(e.get("expressNo") or "") for e in envios] + [str(dev.get("platformExpressNo") or ""), str(dev.get("memberExpressNo") or "")]
+    rastreio = next((c for c in codigos if c), "")
+    assinado = any(e.get("returnPackageStatus") == 4 for e in envios) or bool(dev.get("sellerSignedTime"))
+    if situacao in (11, 13):
+        etapa = "sem_retorno"
+    elif volta and dev.get("receiveType") == 2:
+        etapa = "armazem"
+    elif volta and assinado:
+        etapa = "chegou"
+    elif situacao in (9, 12):
+        etapa = "reembolsada" if volta and rastreio and not any(e.get("returnPackageStatus") == 5 for e in envios) else "sem_retorno"
+    else:
+        etapa = ETAPA_SHEIN.get(situacao, "analise")
+    prazo = hora_shein(x.get({14: "reissueEtaTime", 15: "uploadExpressEtaTime"}.get(situacao, "etaTime"))) if etapa == "responder" else None
+    bens, devolvidos = x.get("goodsList") or [], dev.get("returnGoodsInfoList") or []
+    razao = next((r.get("reason") or "" for g in bens for r in g.get("aftersalesReasonList") or []), "")
+    grupo, motivo = next((m for parte, m in MOTIVO_SHEIN if parte in razao.lower()), ("outro", razao or "Outro motivo"))
+    pedido, pedida = str(x.get("orderNo") or ""), x.get("applyInfo") or {}
+    # o motivo em português vem com o grupo e o detalhe colados: "...da páginaO material..."
+    em_portugues = next((re.sub(r"(?<=[a-zà-ú])(?=[A-ZÀ-Ú])", ". ", r.get("reason") or "") for g in devolvidos for r in g.get("returnReasonList") or [] if r.get("language") == "PT"), "")
+    fotos = [i.get("link") for g in devolvidos for i in g.get("returnImageList") or [] if i.get("type") == 1] + [i.get("url") for i in pedida.get("buyerEvidences") or [] if i.get("type") == 1]
+    fotos = ["https:" + u if u.startswith("//") else u for u in fotos if u]
+    preco = sum(float(g.get("sellerCurrencyPrice") or 0) - float(g.get("sellerCurrencyStoreCouponPrice") or 0) - float(g.get("sellerCurrencyPromotionPrice") or 0) for g in devolvidos)
+    return {
+        "canal": shein.nome, "chave": x["aftersalesOrderNo"], "pedido": pedido,
+        "codigos": [c.upper() for c in dict.fromkeys([*codigos, x.get("returnOrderNo") or "", x["aftersalesOrderNo"], pedido]) if c],
+        "rastreio": rastreio, "grupo_motivo": grupo, "motivo": motivo, "texto_comprador": pedida.get("buyerRemark") or em_portugues,
+        "situacao_canal": str(situacao or ""), "etapa": etapa, "valor": round(preco or float((x.get("costSummary") or {}).get("totalGoodsSettlePrice") or 0), 2),
+        "prazo": prazo, "afeta_reputacao": None, "criada_em": hora_shein(x.get("requestTime")),
+        "canal_em": hora_shein(dev.get("lastUpdateTime")) or hora_shein(x.get("requestTime")), "fotos_comprador": [u for u in dict.fromkeys(fotos) if u.startswith("https://")],
+        "itens": [{k: i[k] for k in ("nome", "sku", "quantidade", "imagem")} for i in juntar_unidades(
+            [{"nome": g.get("goodsTitle") or "", "sku": g.get("skuSn") or "", "imagem": g.get("goodsThumb")} for g in bens])],
+    }
+
+
+def caso_shein(x: dict, d: dict) -> dict:
+    situacao, plano = x.get("aftersalesOrderSubStatus"), x.get("aftersalesResolutionPlan")
+    fim, pago = situacao in (9, 11, 12, 13), situacao in (9, 12) and plano in (1, 2)
+    return {"tipo": "reembolso" if d["etapa"] == "reembolsada" else "devolucao" if x.get("returnOrderNo") else "reclamacao",
+            "caso": "encerrado" if fim else "aberto", "decisao": "comprador" if pago else "pliar" if fim and plano == 3 else "sem" if fim else "",
+            "decidida_em": d["canal_em"] if fim else None, "reembolso": d["valor"] if pago else 0,
+            "pago_por": "pliar" if pago and float((x.get("costSummary") or {}).get("totalGoodsSettlePrice") or 0) > 0 else None}
+
+
+def recurso_shein(x: dict) -> datetime.datetime | None:
+    """Até quando a Pliar pode recorrer do frete da devolução."""
+    return hora_shein(x.get("freightAppealDeadline")) if x.get("freightAppealEligibility") == 1 else None
+
+
 # o TikTok escreve o motivo com o momento do pedido na frente: ecom_order_delivered_refund_reason_missing_product
 MOTIVO_TIKTOK = (
     ("package_lost", ("nao_recebido", "Pacote perdido no transporte")), ("package_dam", ("avariado", "Pacote danificado no transporte")),
@@ -725,6 +840,9 @@ def contas_shopee(renda: dict) -> dict:
 
 async def custo_no_canal(canal: str, pedido: str, chave: str) -> float | None:
     """Fretes e taxas que o canal cobrou da Pliar numa venda devolvida. None quando o canal não informa por aqui."""
+    if canal == shein.nome:
+        contas = next((x.get("costSummary") for x in await shein_ler("/open-api/after-sales-order/details", {"aftersalesOrderNos": [chave]}) or []), None) if shein.configurado else None
+        return round(max(0.0, sum(float(contas.get(c) or 0) for c in ("totalReturnPerformance", "totalReturnExpense")) - float(contas.get("totalReturnFreightSubsidy") or 0)), 2) if contas else None
     if canal == "Shopee" and pedido:
         renda = (await shopee_get("/api/v2/payment/get_escrow_detail", {"order_sn": pedido})).get("order_income")
         if not renda or renda.get("escrow_amount_after_adjustment") is None:

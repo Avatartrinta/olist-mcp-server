@@ -101,7 +101,7 @@ function moldura(aba, ...conteudo) {
 function faixa() {
   const a = estado.alerta;
   if (!a?.n) return h('div', { id: 'faixa', hidden: true });
-  const onde = a.canais.map(c => c.startsWith('Amazon') ? 'na Amazon' : c === 'Mercado Livre' ? 'no Mercado Livre' : c === 'TikTok Shop' ? 'no TikTok' : 'em ' + c);
+  const onde = a.canais.map(c => c.startsWith('Amazon') ? 'na Amazon' : c === 'Mercado Livre' ? 'no Mercado Livre' : c === 'TikTok Shop' ? 'no TikTok' : c === 'Shein' ? 'na Shein' : 'em ' + c);
   return h('button', { id: 'faixa', class: 'faixa', onclick: () => irLista('vence_hoje') }, h('span', {}, `${nDevolucoes(a.n)} ${a.n === 1 ? 'vence' : 'vencem'} hoje. Resolva ${[...new Set(onde)].join(' e ')}.`), h('b', {}, 'Ver'));
 }
 async function lerAlerta() {
@@ -117,7 +117,7 @@ const DECISAO = { comprador: 'A favor do comprador', canal: 'O canal cobriu', pl
 const CONTESTOU = { aberta: 'Contestada, esperando', ganha: 'Contestação deu certo', perdida: 'Contestação não deu certo', nao: 'Não contestada' };
 function etqCaso(d) {
   if (d.tipo === 'reembolso') return h('span', { class: 'etq' }, 'Pacote não confirmado');
-  if (d.compensar_ate && new Date(d.compensar_ate) > new Date() && !d.contestacao) return h('span', { class: 'etq urgente' }, 'Pedir compensação até ' + hora(d.compensar_ate));
+  if (d.compensar_ate && new Date(d.compensar_ate) > new Date() && !d.contestacao) return h('span', { class: 'etq urgente' }, (d.canal === 'Shein' ? 'Recorrer do frete até ' : 'Pedir compensação até ') + hora(d.compensar_ate));
   return d.caso === 'encerrado' ? h('span', { class: 'etq' + ({ pliar: ' boa', canal: ' boa', comprador: ' atencao' }[d.decisao] || '') }, DECISAO[d.decisao]) : prazoEtq(d);
 }
 const linhaReembolso = d => Number(d.reembolso) > 0 && h('span', { class: 'forte' }, `Reembolso de ${reais(d.reembolso)}, ${PAGOU[d.pago_por]}`, Number(d.compensado) > 0 ? ` · compensação de ${reais(d.compensado)}` : '');
@@ -170,7 +170,7 @@ const blocoFase = r => r.fase && h('section', { class: 'cartao fase' }, h('ol', 
 const TAREFAS = [
   ['sem_chegar', 'Pedir mais tempo ao canal', 'O prazo para contestar acaba em até 3 dias e o pacote ainda não chegou. Vencido, o canal aceita a devolução sozinho.', true],
   ['responder', 'Responder no canal', 'O marketplace espera a nossa resposta e tem prazo.', true],
-  ['compensar', 'Pedir compensação à Shopee', 'A Shopee reembolsou o comprador e abriu prazo para a Pliar pedir o valor.', true],
+  ['compensar', 'Pedir compensação ao canal', 'Shopee: reembolsou o comprador e abriu prazo para a Pliar pedir o valor. Shein: dá para recorrer do frete da devolução.', true],
   ['conferir', 'Conferir pacotes', 'Já entregues na Pliar. Abra, confira as peças e fotografe.'],
   ['perdidas', 'Conferir perdidas no transporte', 'O Mercado Livre perdeu o pacote e não vi o pagamento.'],
   ['contestar', 'Contestar no canal', 'Avaria no transporte ou erro do cliente. Conteste no site do canal com as fotos e anote o resultado.', true],
@@ -757,7 +757,7 @@ function desenharDetalhe(r, resultado = h('div', {}, blocoResultado(r))) {
   const linhaTab = (nome, valor) => valor && h('tr', {}, h('td', {}, nome), h('td', { style: 'white-space:normal' }, valor));
   moldura(semPacote ? 'casos' : 'receber',
     h('p', {}, h('button', { class: 'botao', onclick: () => history.length > 1 ? history.back() : (location.hash = 'lista') }, 'Voltar')),
-    d.compensar_ate && new Date(d.compensar_ate) > new Date() && !r.resultado && h('p', { class: 'nota urgente' }, `A Shopee reembolsou o comprador. Peça a compensação no site da Shopee até ${hora(d.compensar_ate)} e anote abaixo o que foi feito.`),
+    d.compensar_ate && new Date(d.compensar_ate) > new Date() && !r.resultado && h('p', { class: 'nota urgente' }, d.canal === 'Shein' ? `A Shein cobrou o frete da devolução e aceita recurso até ${hora(d.compensar_ate)}. Se a culpa não foi da Pliar, recorra no site da Shein e anote abaixo o que foi feito.` : `A Shopee reembolsou o comprador. Peça a compensação no site da Shopee até ${hora(d.compensar_ate)} e anote abaixo o que foi feito.`),
     blocoFase(r),
     !semPacote && h('ol', { class: 'passos' }, [['Conferir', c, 'conferencia'], d.canal === 'Amazon FBA Onsite' && ['Registrar no T-REX', c?.registrada_em, 'registro'],
       ['Nota de devolução', r.nota_devolucao && !['Pendente', 'Rejeitada'].includes(r.nota_devolucao.situacao), 'nota'], ['Resultado', r.resultado && r.resultado.contestacao !== 'aberta', 'resultado']]
@@ -930,7 +930,7 @@ async function telaErros() {
     h('div', { class: 'abas', role: 'group', 'aria-label': 'Período' }, [7, 30, 60].map(n => h('button', { 'aria-pressed': String(estado.dias === n), onclick: () => { estado.dias = n; telaErros(); } }, `${n} dias`))),
     h('div', { class: 'numeros' }, numero(reais(r.total), 'Custo total', `${r.erros.length} ${r.erros.length === 1 ? 'devolução' : 'devoluções'} por erro da PLIAR`), numero(reais(r.canal), 'Frete e taxas', 'Cobrados pelo canal'), numero(reais(r.produto), 'Produto perdido', 'Custo do que não volta à venda'), numero(reais(r.recuperado), 'Recuperado', 'Já descontado do total')),
     r.incompletas > 0 && h('p', { class: 'nota' }, `${r.incompletas} ${r.incompletas === 1 ? 'devolução está' : 'devoluções estão'} com a conta incompleta. O total real pode ser maior. `, h('a', { class: 'elo', href: '#dados/custos' }, 'Informar o custo dos produtos')),
-    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Soma o frete e as taxas que o canal cobrou da PLIAR com o custo do produto que não volta à venda, e desconta o que foi recuperado. Na Shopee, a cobrança vem do extrato do pedido. No Mercado Livre, vem só o frete da devolução. Amazon, TikTok e Shein não informam esse valor aqui. Ficam fora o dinheiro devolvido ao comprador (${reais(r.reembolso)}), porque é a venda desfeita, a embalagem e a mão de obra.`)),
+    h('details', { class: 'conta-taxa' }, h('summary', {}, 'Como a conta é feita'), h('p', { class: 'suave' }, `Soma o frete e as taxas que o canal cobrou da PLIAR com o custo do produto que não volta à venda, e desconta o que foi recuperado. Na Shopee, a cobrança vem do extrato do pedido. No Mercado Livre, vem só o frete da devolução. Na Shein, vem o serviço da devolução. Amazon e TikTok não informam esse valor aqui. Ficam fora o dinheiro devolvido ao comprador (${reais(r.reembolso)}), porque é a venda desfeita, a embalagem e a mão de obra.`)),
     r.tipos.length > 0 && h('section', { class: 'cartao', style: 'margin-bottom:1.2rem' }, h('h2', {}, 'Por tipo de erro'), barras(r.tipos.map(t => ({ nome: t.nome, total: t.valor, n: t.total })), t => `${reais(t.total)} · ${t.n}`)),
     r.erros.length ? h('div', { class: 'rolagem' }, h('table', { class: 'hoje' }, h('thead', {}, h('tr', {}, ['Produto', 'Marketplace', 'Erro', 'Frete e taxas', 'Produto perdido', 'Custo', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'so-leitor' }, 'Abrir'))))),
       h('tbody', {}, r.erros.map(x => h('tr', {}, cel('Produto', h('span', { class: 'com-foto' }, x.foto && h('img', { src: x.foto, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { class: 'quebra curto' }, x.produto || 'Produto não informado'))),

@@ -340,6 +340,30 @@ async def sincronizar_tiktok() -> int:
     return n
 
 
+async def sincronizar_shein() -> int:
+    """Pós-venda da Shein: devoluções e reembolsos. A primeira leitura vai pela data do pedido; depois, só o que mudou e o que está aberto."""
+    canal, nome, agora = canais.shein.nome, "Shein: pós-venda", datetime.datetime.now(UTC)
+    antes = await lido_ate(nome)
+    corte = agora - datetime.timedelta(days=DIAS_HISTORICO)
+    mudou = await canais.casos_shein(max(corte, antes - datetime.timedelta(days=1)) if antes else corte, bool(antes))
+    abertos = [x["chave"] for x in await sql("SELECT chave FROM devolucoes WHERE canal=%s AND caso='aberto' AND NOT manual", (canal,))]
+    casos, devolucoes = await canais.detalhes_shein(sorted({*mudou, *abertos}))
+    for x in casos:
+        dev = devolucoes.get(x.get("returnOrderNo") or "") or {}
+        if x.get("returnOrderNo") and not dev and x["aftersalesOrderNo"] in abertos:
+            continue  # resposta pela metade não pode apagar o que já foi lido
+        d = canais.normaliza_shein(x, dev)
+        d["canal_em"] = mudou.get(x["aftersalesOrderNo"]) or d["canal_em"]
+        ident = await gravar(d, completa=not x.get("returnOrderNo") or bool(dev))
+        await guardar_caso(ident, canais.caso_shein(x, d))
+        await sql("UPDATE devolucoes SET entregue_em=coalesce(%s, entregue_em), compensar_ate=%s WHERE id=%s", (canais.hora_shein(dev.get("sellerSignedTime")), canais.recurso_shein(x), ident))
+    await sql("UPDATE devolucoes d SET tipo='devolucao' WHERE d.canal=%s AND d.tipo='reembolso' AND EXISTS (SELECT 1 FROM conferencias c WHERE c.devolucao_id=d.id)", (canal,))
+    await marcar_lido(nome, agora)
+    log("shein:", ", ".join(f"{x['tipo']}/{x['etapa']}={x['n']} (R$ {x['v']}, {x['c']} com recurso de frete)" for x in await sql(
+        "SELECT tipo, etapa, count(*) AS n, sum(reembolso) AS v, count(*) FILTER (WHERE compensar_ate > now()) AS c FROM devolucoes WHERE canal=%s GROUP BY 1, 2 ORDER BY 1, 2", (canal,))))
+    return len(casos)
+
+
 async def complemento(caminho: str) -> tuple[dict | None, bool]:
     """Dado extra do Mercado Livre. O segundo valor diz se dá para confiar: falha passageira faz ler de novo no próximo ciclo."""
     try:
@@ -502,7 +526,7 @@ async def sincronizar_amazon() -> int:
     agora = datetime.datetime.now(UTC)
     antes = await lido_ate("Amazon: reembolsos pelo imposto da venda")
     # relê uma semana: a Amazon pode demorar dias para lançar
-    desde = max(agora - datetime.timedelta(days=DIAS_HISTORICO), antes - datetime.timedelta(days=7)) if antes else agora - datetime.timedelta(days=DIAS_HISTORICO)
+    desde = max(agora - datetime.timedelta(days=DIAS_HISTORICO), antes - datetime.timedelta(days=7)) if antes and await lido_ate("Amazon: origem dos reembolsos") else agora - datetime.timedelta(days=DIAS_HISTORICO)
     lancados = await canais.reembolsos_amazon(desde)
     classic = await vendas_classic({ev["AmazonOrderId"] for ev in lancados if canais.falta_a_venda(ev)})
     achados: dict[tuple[str, str, str], dict] = {}
@@ -519,6 +543,7 @@ async def sincronizar_amazon() -> int:
     if not antes:  # a primeira leitura guardava a primeira nota do pedido, que podia ser de outro canal: refaz essas linhas
         await sql("DELETE FROM devolucoes d WHERE d.canal LIKE 'Amazon%%' AND NOT d.manual AND d.etapa='reembolsada' AND d.nota->>'canal' <> d.canal " + SEM_USO)
     await marcar_lido("Amazon: reembolsos pelo imposto da venda", agora)
+    await marcar_lido("Amazon: origem dos reembolsos", agora)
     await criar_reembolsadas()
     await aplicar_reembolsos()
     log("amazon, garantias e contestações no extrato:", ", ".join(f"{x['origem']}={x['n']} (R$ {x['v']})" for x in await sql(
@@ -1109,7 +1134,7 @@ async def ligacoes() -> list[dict]:
     limite = datetime.datetime.now(UTC) - datetime.timedelta(hours=3)
     return [{"canal": c.nome, "ligado": c.configurado, "ultimo_ok": por.get(c.nome, {}).get("ultimo_ok"),
                 "parado": bool(por.get(c.nome, {}).get("ultimo_ok") and por[c.nome]["ultimo_ok"] < limite),
-                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.olist)]
+                "erro": por.get(c.nome, {}).get("erro")} for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.shein, canais.olist)]
 
 
 SITUACOES_PERDIDA = {"conferir": "Falta conferir", "cobrar": "Cobrar do Mercado Livre", "pago": "Paga", "sem": "Sem direito"}
@@ -2712,7 +2737,7 @@ async def api_trex_feito(req: Request):
 
 async def saude(req: Request):
     await sql("SELECT 1")
-    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.olist)}})
+    return JSONResponse({"ok": True, "versao": "1", "canais": {c.nome: c.configurado for c in (canais.shopee, canais.ml, canais.amazon, canais.tiktok, canais.shein, canais.olist)}})
 
 
 async def pagina(req: Request):
@@ -2769,6 +2794,7 @@ async def vida(app):
                asyncio.create_task(ciclo(canais.ml, sincronizar_ml)),
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
                asyncio.create_task(ciclo(canais.tiktok, sincronizar_tiktok)),
+               asyncio.create_task(ciclo(canais.shein, sincronizar_shein)),
                asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()), asyncio.create_task(ciclo_preparo()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
