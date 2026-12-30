@@ -1,0 +1,28 @@
+name: Testes do app de devoluções
+on:
+  push:
+    branches: [devolucoes-app]
+  pull_request:
+    branches: [devolucoes-app]
+permissions:
+  contents: read
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: devolucoes_teste
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt "pytest<9"
+      - run: python -m pytest testes -q
+      - run: node --check static/app.js

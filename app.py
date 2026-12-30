@@ -23,6 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
+import httpx
 import uvicorn
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -174,6 +175,8 @@ CREATE TABLE IF NOT EXISTS insucessos (
 CREATE INDEX IF NOT EXISTS insucessos_rastreio ON insucessos (rastreio);
 CREATE TABLE IF NOT EXISTS leituras (
   codigo text PRIMARY KEY, usuario_id int NOT NULL REFERENCES usuarios(id), em timestamptz NOT NULL DEFAULT now(), resolvida boolean NOT NULL DEFAULT false);
+CREATE TABLE IF NOT EXISTS responsaveis (
+  fase text PRIMARY KEY, usuario_id int NOT NULL REFERENCES usuarios(id));
 CREATE TABLE IF NOT EXISTS sincronizacao (
   canal text PRIMARY KEY, ultimo_ok timestamptz, erro text, em timestamptz NOT NULL DEFAULT now());
 """
@@ -374,7 +377,8 @@ async def complemento(caminho: str) -> tuple[dict | None, bool]:
 
 async def sincronizar_ml() -> int:
     corte = datetime.datetime.now(UTC) - datetime.timedelta(days=DIAS_HISTORICO)
-    vistos = {r["chave"]: r for r in await sql("SELECT id, chave, canal_em, etapa, completa, acompanhada_em, tipo, rastreio FROM devolucoes WHERE canal='Mercado Livre'")}
+    vistos = {r["chave"]: r for r in await sql("SELECT id, chave, canal_em, etapa, completa, acompanhada_em, tipo, rastreio, sincronizada_em FROM devolucoes WHERE canal='Mercado Livre'")}
+    meio_dia = datetime.datetime.now(UTC) - datetime.timedelta(hours=12)  # o que vai para o armazém do canal não passa pela Pliar: basta reler duas vezes por dia
     n = 0
     for situacao in ("opened", "closed"):
         for pagina in range(20):
@@ -386,7 +390,7 @@ async def sincronizar_ml() -> int:
                     continue
                 antes = vistos.get(str(c["id"]))
                 # entregue, encerrada e sem mudança desde a última leitura: nada a buscar
-                if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and antes["etapa"] not in ("caminho", "armazem", "responder") \
+                if antes and antes["completa"] and antes["canal_em"] == canais.ts(c["last_updated"]) and (antes["etapa"] not in ("caminho", "armazem", "responder") or antes["etapa"] == "armazem" and antes["sincronizada_em"] > meio_dia) \
                         and (antes["etapa"] != "chegou" or antes["acompanhada_em"]):
                     if not antes["tipo"]:  # gravada antes de o app guardar a decisão: a lista já traz o que falta
                         await guardar_caso(antes["id"], canais.caso_ml(c, None, {"shipments": True} if antes["rastreio"] else None))
@@ -439,6 +443,47 @@ async def notas_do_trecho(inicio: datetime.date, fim: datetime.date, tem: set) -
 NOTAS_LIDAS = f"notas de devolução de cliente, {DIAS_HISTORICO} dias"
 
 
+async def nota_sumiu(nota_id: int, numero: str) -> bool:
+    """A nota foi excluída no Olist? Só vale com duas respostas "não encontrada" e sem ela na busca pelo número: por engano, o app faria outra."""
+    for espera in (0, 3):
+        await asyncio.sleep(espera)
+        try:
+            await canais.olist_get(f"/notas/{nota_id}", None, (3, 10))
+            return False
+        except CanalErro as e:
+            if str(e) != "erro 404":
+                raise
+    r = await canais.olist_get("/notas", {"numero": numero, "tipo": "E", "limit": 20}, (3, 10))
+    if not isinstance(r.get("itens"), list):
+        raise CanalErro("resposta sem a lista de notas")
+    return bool(numero) and not any(str(x.get("id")) == str(nota_id) for x in r["itens"])
+
+
+async def reler_notas_abertas() -> None:
+    """Notas ainda sem autorização, uma por uma: a leitura por data não mostra a que foi excluída nem a autorizada semanas depois."""
+    for x in await sql("SELECT n.id, n.numero, n.situacao FROM notas_devolucao n WHERE n.situacao IN ('1', '4', '5', '9', '10') AND NOT EXISTS "
+                       "(SELECT 1 FROM emissoes e WHERE e.nota_id=n.id AND e.estado='andamento') ORDER BY n.id DESC LIMIT 40"):
+        try:
+            try:
+                n = await canais.olist_sem_pressa(f"/notas/{x['id']}")
+            except CanalErro as e:
+                if str(e) != "erro 404" or not await nota_sumiu(x["id"], x["numero"]):
+                    raise
+                n = None
+        except CanalErro as e:  # na dúvida nada muda: tenta na próxima leitura
+            log("nota sem autorização, fica para depois:", x["numero"], e)
+            continue
+        if n is not None:
+            if n.get("situacao") and str(n["situacao"]) != x["situacao"]:
+                await sql("UPDATE notas_devolucao SET situacao=%s WHERE id=%s", (str(n["situacao"]), x["id"]))
+            continue
+        log(f"nota {x['numero']} foi excluída no Olist")
+        for e in await sql("UPDATE emissoes SET estado='erro', nota_id=NULL, detalhe=%s, em=now() WHERE nota_id=%s AND estado <> 'andamento' RETURNING devolucao_id, usuario_id",
+                           (f"A nota {x['numero']} foi excluída no Olist. Dá para criar outra.", x["id"])):
+            await evento(e["devolucao_id"], {"id": e["usuario_id"]}, "nota excluída no Olist", {"nota": x["id"], "numero": x["numero"]})
+        await sql("DELETE FROM notas_devolucao n WHERE id=%s AND NOT EXISTS (SELECT 1 FROM emissoes e WHERE e.nota_id=n.id)", (x["id"],))
+
+
 async def sincronizar_olist() -> int:
     """Notas de devolução já emitidas no Olist, ligadas ao pedido da venda que elas referenciam."""
     hoje = datetime.datetime.now(BRT).date()
@@ -463,6 +508,8 @@ async def sincronizar_olist() -> int:
                 continue
             await sql("INSERT INTO notas_devolucao (id, numero, situacao, emitida_em, valor, venda_chave, pedido) VALUES (%s,%s,%s,%s,%s,%s,%s) "
                       "ON CONFLICT (id) DO NOTHING", (x["id"], x["numero"], x["situacao"], x["emitida_em"], x["valor"], chave, pedido))
+    if completo:
+        await reler_notas_abertas()
     guardadas = await sql("SELECT count(*) AS n FROM notas_devolucao", um=True)
     log(f"notas de devolução: {n} de cliente, {fora} de estoque ou armazenagem ignoradas, {guardadas['n']} guardadas")
     # nota do app que a Sefaz rejeitou depois, ou que foi cancelada no Olist: volta a aceitar nova tentativa
@@ -894,11 +941,16 @@ class Recusa(Exception):
 falhas: dict[str, list[float]] = {}
 
 
-def freio(chave: str) -> None:
+def freio(chave: str, limite: int = 8) -> None:
     agora = time.time()
     falhas[chave] = [t for t in falhas.get(chave, []) if agora - t < 900]
-    if len(falhas[chave]) >= 8:
+    if len(falhas[chave]) >= limite:
         raise Recusa("Muitas tentativas. Espere 15 minutos.", 429)
+
+
+def aparelho(req: Request) -> str:
+    """Endereço de quem está entrando, informado pelo Railway."""
+    return (req.headers.get("x-real-ip") or req.headers.get("x-forwarded-for") or (req.client.host if req.client else "")).split(",")[-1].strip()
 
 
 def resumo_token(t: str) -> str:
@@ -930,8 +982,8 @@ def nome_senha(d: dict) -> tuple[str, str]:
     nome, senha = str(d.get("nome") or "").strip(), str(d.get("senha") or "")
     if not 2 <= len(nome) <= 40:
         raise Recusa("Escreva o nome.")
-    if not 6 <= len(senha) <= 100:
-        raise Recusa("A senha precisa de pelo menos 6 caracteres.")
+    if not 8 <= len(senha) <= 100:
+        raise Recusa("A senha precisa de pelo menos 8 caracteres.")
     return nome, senha
 
 
@@ -946,12 +998,16 @@ async def abrir_sessao(u: dict) -> Response:
 async def api_entrar(req: Request):
     d = await corpo(req)
     nome = str(d.get("nome") or "").strip().lower()
-    freio(nome)
+    # o bloqueio é do nome naquele aparelho: um estranho não consegue mais impedir a equipe de entrar
+    chave, rede = f"{nome}|{aparelho(req)}", f"rede|{aparelho(req)}"
+    freio(chave)
+    freio(rede, 40)
     u = await sql("SELECT * FROM usuarios WHERE lower(nome)=%s AND ativo", (nome,), um=True)
     if not u or not await asyncio.to_thread(confere_senha, str(d.get("senha") or ""), u["senha"]):
-        falhas[nome].append(time.time())
+        falhas[chave].append(time.time())
+        falhas[rede].append(time.time())
         raise Recusa("Nome ou senha não conferem.", 401)
-    falhas.pop(nome, None)
+    falhas.pop(chave, None)
     return await abrir_sessao(u)
 
 
@@ -979,6 +1035,10 @@ async def api_sair(req: Request):
     return r
 
 
+async def anotar_equipe(u: dict, acao: str, alvo) -> None:
+    await sql("INSERT INTO eventos (usuario_id, acao, detalhe) VALUES (%s, %s, %s)", (u["id"], "equipe: " + acao, Jsonb({"usuario": int(alvo)})))
+
+
 async def api_equipe(req: Request):
     u = await usuario(req)
     if not u["admin"]:
@@ -992,20 +1052,25 @@ async def api_equipe(req: Request):
                 _, senha = nome_senha({"nome": "conta", "senha": d["senha"]})
                 x = await sql("UPDATE usuarios SET senha=%s WHERE id=%s RETURNING nome", (cifra(senha), int(d["id"])), um=True)
                 await sql("DELETE FROM sessoes WHERE usuario_id=%s", (int(d["id"]),))
-                falhas.pop(((x or {}).get("nome") or "").lower(), None)
+                for k in [k for k in falhas if k.startswith(((x or {}).get("nome") or "").lower() + "|")]:
+                    falhas.pop(k)
+                await anotar_equipe(u, "senha trocada", d["id"])
                 log(f"equipe: senha do usuário {int(d['id'])} trocada, por {u['id']}")
             elif "admin" in d:
                 await sql("UPDATE usuarios SET admin=%s WHERE id=%s", (d["admin"] is True, int(d["id"])))
+                await anotar_equipe(u, "virou administrador" if d["admin"] is True else "deixou de ser administrador", d["id"])
                 log(f"equipe: usuário {int(d['id'])} administrador={d['admin'] is True}, por {u['id']}")
             else:
                 await sql("UPDATE usuarios SET ativo=%s WHERE id=%s", (bool(d.get("ativo")), int(d["id"])))
+                await anotar_equipe(u, "acesso ligado" if d.get("ativo") else "acesso desligado", d["id"])
         else:
             nome, senha = nome_senha(d)
             r = await sql("INSERT INTO usuarios (nome, senha) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING id",
                           (nome, cifra(senha)), um=True)
             if not r:
                 raise Recusa("Já existe alguém com esse nome.")
-    return saida({"eu": u["id"], "equipe": await sql("SELECT id, nome, admin, ativo FROM usuarios ORDER BY ativo DESC, nome")})
+            await anotar_equipe(u, "pessoa criada", r["id"])
+    return saida({"eu": u["id"], "responsaveis": await sql("SELECT fase, usuario_id FROM responsaveis"), "equipe": await sql("SELECT id, nome, admin, ativo FROM usuarios ORDER BY ativo DESC, nome")})
 
 
 # ---------- devoluções ----------
@@ -1042,7 +1107,10 @@ FASE = (f"CASE WHEN c.devolucao_id IS NOT NULL THEN CASE WHEN {REGISTRAR_ATE} IS
         "WHEN d.etapa IN ('responder', 'analise') THEN 'aberto' WHEN d.etapa = 'caminho' THEN 'caminho' "
         f"WHEN d.etapa = 'chegou' AND d.confirmada_em IS NULL THEN 'conferir' WHEN d.etapa = 'chegou' AND {NOTA_FALTA} THEN 'nota' "
         "WHEN r.devolucao_id IS NULL AND d.compensar_ate > now() OR d.etapa = 'chegou' AND d.pago_por = 'confirmar' OR r.contestacao = 'aberta' THEN 'dinheiro' "
-        "WHEN d.etapa = 'chegou' THEN 'encerrado' END")
+        "WHEN d.etapa = 'chegou' THEN 'encerrado' "
+        # o produto não passa pela bancada: vai para o armazém do canal, não volta, ou só o reembolso apareceu
+        "WHEN d.etapa = 'reembolsada' THEN CASE WHEN r.devolucao_id IS NOT NULL THEN 'encerrado' WHEN d.reembolso_em < now() - interval '30 days' THEN 'dinheiro' ELSE 'caminho' END "
+        "WHEN d.caso = 'aberto' THEN 'aberto' WHEN d.pago_por = 'confirmar' THEN 'dinheiro' ELSE 'encerrado' END")
 FASES = ("aberto", "caminho", "conferir", "nota", "dinheiro", "encerrado")
 FILTROS = {
     "conferir": f"c.devolucao_id IS NULL AND d.confirmada_em IS NULL AND d.etapa='chegou' AND NOT coalesce({VENCIDA}, false)",
@@ -1064,8 +1132,11 @@ FILTROS = {
     "nota": "c.estado <> 'vazio' AND d.nota->>'id' IS NOT NULL AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
     # chegou de volta na Pliar, com ou sem bipe, e a venda ainda não tem nota de devolução autorizada
     "sem_nota": "d.tipo <> 'reclamacao' AND (d.etapa='chegou' OR c.devolucao_id IS NOT NULL) AND coalesce(c.estado, '') <> 'vazio' AND (nd.numero IS NULL OR nd.situacao IN ('1', '5'))",
+    # reembolso pago há mais de 30 dias, sem pacote bipado e sem ninguém ter anotado o que foi feito
+    "sem_pacote": "c.devolucao_id IS NULL AND r.devolucao_id IS NULL AND d.etapa='reembolsada' AND d.reembolso_em < now() - interval '30 days'",
     "contestar": CONTESTAR,
     "contestando": "r.contestacao = 'aberta'",
+    "contestando_parada": "r.contestacao = 'aberta' AND r.alterado_em < now() - interval '7 days'",
     "erros": CULPA_PLIAR,
     "resultado": f"c.devolucao_id IS NOT NULL AND r.devolucao_id IS NULL AND NOT {CONTESTAR}",
     "conferidas": "c.devolucao_id IS NOT NULL",
@@ -1081,7 +1152,7 @@ NOTA_DEVOLUCAO = ("LEFT JOIN LATERAL (SELECT n.numero, n.situacao, n.emitida_em,
                   "((n.pedido <> '' AND (n.pedido = d.pedido OR n.pedido = ANY(d.codigos))) OR (n.venda_chave <> '' AND n.venda_chave = d.nota->>'chave')) "
                   "ORDER BY n.id DESC LIMIT 1) nd ON true")
 JUNCAO_TUDO = f"{JUNCAO} LEFT JOIN resultados r ON r.devolucao_id=d.id LEFT JOIN entradas en ON en.devolucao_id=d.id {NOTA_DEVOLUCAO}"
-ORDEM = {"sem_chegar": "d.prazo", "fase_encerrado": "d.criada_em DESC", "conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
+ORDEM = {"sem_pacote": "d.valor DESC", "sem_chegar": "d.prazo", "fase_encerrado": "d.criada_em DESC", "conferidas": "c.recebida_em DESC", "nota": "c.recebida_em DESC", "resultado": "c.recebida_em DESC", "registrar": f"{REGISTRAR_ATE}, d.id",
          "contestando": "r.alterado_em", "erros": "coalesce(c.recebida_em, d.criada_em) DESC", "vencidas": "d.prazo DESC NULLS LAST", "vence_hoje": AGIR_ATE, "vence_3": AGIR_ATE, "vence_7": AGIR_ATE, "chegaram_hoje": "c.recebida_em DESC", "problema_mes": "c.recebida_em DESC", "todas": "d.criada_em DESC NULLS LAST"}
 COLUNAS = (f"d.movimento = '{canais.SEM_RESPOSTA}' AS sem_resposta, "
            "d.id, d.canal, d.pedido, d.rastreio, d.grupo_motivo, d.motivo, d.texto_comprador, d.etapa, d.valor, d.prazo, "
@@ -1142,6 +1213,90 @@ SITUACOES_PERDIDA = {"conferir": "Falta conferir", "cobrar": "Cobrar do Mercado 
 SITUACAO_PERDIDA = "CASE WHEN p.situacao <> '' THEN p.situacao WHEN p.coberta OR p.reembolso = 0 THEN 'pago' ELSE 'conferir' END"
 
 
+async def donos() -> dict[str, str]:
+    """Quem cuida de cada etapa. Quem perdeu o acesso deixa a etapa sem responsável."""
+    return {x["fase"]: x["nome"] for x in await sql("SELECT p.fase, u.nome FROM responsaveis p JOIN usuarios u ON u.id=p.usuario_id WHERE u.ativo")}
+
+
+async def api_responsaveis(req: Request):
+    u = await usuario(req)
+    if not u["admin"]:
+        raise Recusa("Só o administrador define os responsáveis.", 403)
+    b = await corpo(req)
+    if b.get("fase") not in FASES or b["fase"] == "encerrado":
+        raise Recusa("Etapa inválida.")
+    if b.get("usuario"):
+        if not await sql("SELECT 1 FROM usuarios WHERE id=%s AND ativo", (int(b["usuario"]),), um=True):
+            raise Recusa("Esta pessoa não tem acesso ativo.")
+        await sql("INSERT INTO responsaveis VALUES (%s, %s) ON CONFLICT (fase) DO UPDATE SET usuario_id=EXCLUDED.usuario_id", (b["fase"], int(b["usuario"])))
+    else:
+        await sql("DELETE FROM responsaveis WHERE fase=%s", (b["fase"],))
+    await sql("INSERT INTO eventos (usuario_id, acao, detalhe) VALUES (%s, 'equipe: responsável pela etapa', %s)", (u["id"], Jsonb({"fase": b["fase"], "usuario": b.get("usuario") or None})))
+    return saida({"responsaveis": await sql("SELECT fase, usuario_id FROM responsaveis")})
+
+
+AVISO = [("vence_hoje", "com prazo que acaba hoje"), ("vence_3", "com prazo nos próximos 3 dias"), ("responder", "para responder no canal"), ("contestar", "para contestar"), ("contestando_parada", "contestadas há mais de 7 dias sem resposta"),
+         ("compensar", "para pedir compensação"), ("registrar_perto", "do Onsite para registrar no T-REX em até 2 dias"), ("conferir", "entregues e sem conferência"), ("estoque", "com o estoque para resolver"), ("sem_pacote", "reembolsadas há mais de 30 dias sem pacote")]
+
+
+async def aviso_do_dia() -> str:
+    """Resumo dos prazos em texto, pronto para colar no WhatsApp. Sem dado de comprador."""
+    k = await contar()
+    linhas = [f"*Devoluções PLIAR, {datetime.datetime.now(BRT):%d/%m}*"]
+    linhas += [f"- {k[f]} {texto}" for f, texto in AVISO if k[f]] or ["Nenhum prazo aberto e nada esperando."]
+    urgentes = await sql(f"SELECT d.canal, d.pedido, {AGIR_ATE} AS ate {JUNCAO_TUDO} WHERE {FILTROS['vence_hoje']} OR {FILTROS['vence_3']} ORDER BY 3 LIMIT 15")
+    if urgentes:
+        linhas += ["", "*Prazos mais próximos*"] + [f"- {x['ate'].astimezone(BRT):%d/%m %H:%M}: {x['canal']}, pedido {x['pedido'] or 'não identificado'}" for x in urgentes]
+    quem = await donos()
+    if quem:
+        nomes = {"aberto": "Responder", "caminho": "A caminho", "conferir": "Conferir", "nota": "Nota e estoque", "dinheiro": "Dinheiro"}
+        linhas += ["", "*Responsáveis*"] + [f"- {nome}: {quem.get(f, 'sem responsável')} ({k['fase_' + f]})" for f, nome in nomes.items()]
+    parados = [c["canal"] for c in await ligacoes() if c["parado"] or c["erro"]]
+    if parados:
+        linhas += ["", f"Atenção: leitura com problema em {', '.join(parados)}. Pode faltar prazo nesta lista."]
+    return "\n".join(linhas)
+
+
+# e-mail do aviso: só liga com as três variáveis no Railway. Quem recebe é escolha do Nicolas.
+RESEND_API_KEY, AVISO_DE = os.environ.get("RESEND_API_KEY", ""), os.environ.get("AVISO_DE", "")
+AVISO_PARA = [x.strip() for x in os.environ.get("AVISO_PARA", "").split(",") if x.strip()]
+AVISO_HORA = int(os.environ.get("AVISO_HORA", "8"))
+AVISO_ENVIADO = "aviso do dia por e-mail"
+
+
+async def enviar_aviso(agora: datetime.datetime) -> bool:
+    """Um e-mail por dia, a partir da hora marcada. A falha é tentada de novo no próximo ciclo."""
+    antes = await lido_ate(AVISO_ENVIADO)
+    if agora.hour < AVISO_HORA or antes and antes.astimezone(BRT).date() >= agora.date():
+        return False
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post("https://api.resend.com/emails", headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Idempotency-Key": f"devolucoes-{agora:%Y-%m-%d}"},
+                         json={"from": AVISO_DE, "to": AVISO_PARA, "subject": f"Devoluções PLIAR: prazos de {agora:%d/%m}", "text": (await aviso_do_dia()).replace("*", "")})
+    if r.status_code >= 300:
+        log("aviso por e-mail recusado:", r.status_code)
+        return False
+    await marcar_lido(AVISO_ENVIADO, agora)
+    log("aviso por e-mail enviado")
+    return True
+
+
+async def ciclo_aviso() -> None:
+    if not (RESEND_API_KEY and AVISO_DE and AVISO_PARA):
+        log("aviso por e-mail desligado: faltam variáveis")
+        return
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await enviar_aviso(datetime.datetime.now(BRT))
+        except Exception as e:  # noqa: BLE001
+            log("falha no aviso por e-mail:", type(e).__name__)
+
+
+async def api_aviso(req: Request):
+    await usuario(req)
+    return saida({"texto": await aviso_do_dia()})
+
+
 async def api_alerta(req: Request):
     """Faixa do topo, em todas as telas: o que vence hoje."""
     await usuario(req)
@@ -1164,7 +1319,7 @@ async def api_painel(req: Request):
     erros = await erros_nossos(f" AND coalesce(c.recebida_em, d.criada_em) > now() - %s * interval '1 day'{so}", args)
     return saida({
         "erros": {"n": len(erros), "total": round(sum(x["custo_erro"]["total"] for x in erros), 2), "incompletas": sum(bool(x["custo_erro"]["falta"]) for x in erros)},
-        "usuario": {"nome": u["nome"], "admin": u["admin"]}, "dias": dias, "contagem": await contar(so, um_canal), "canais": await ligacoes(),
+        "usuario": {"nome": u["nome"], "admin": u["admin"]}, "responsaveis": await donos(), "dias": dias, "contagem": await contar(so, um_canal), "canais": await ligacoes(),
         "numeros": await sql("SELECT count(*) AS total, coalesce(sum(d.valor), 0) AS valor, count(c.devolucao_id) AS conferidas, count(*) FILTER (WHERE c.destino = 'venda') AS para_venda, "
                              "count(*) FILTER (WHERE c.estado <> 'perfeito') AS com_problema, coalesce(sum(r.recuperado), 0) AS recuperado "
                              f"{JUNCAO_TUDO} {onde}", args, um=True),
@@ -1561,7 +1716,7 @@ async def api_detalhe(req: Request):
     impede = impede_estoque(d, c, res)
     estoque = {k: fase[k] for k in ("estado", "detalhe", "em")} | {
         "aberto": fase["estoque_aberto"], "impede": impede, "esperando": bool(not await lido_ate(PRIMEIRA_ENTRADA) and await sql("SELECT 1 FROM entradas WHERE estado='lancada' LIMIT 1", um=True))}
-    return saida({"fase": fase["fase"], "estoque": estoque, "custo_erro": custo, "emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
+    return saida({"responsavel": (await donos()).get(fase["fase"]), "fechada": await travada(d) if c else "", "fase": fase["fase"], "estoque": estoque, "custo_erro": custo, "emissao": em, "devolucao": d, "conferencia": c, "midias": m, "sugestao": sugestao(d, c, registro and registro["ate"]), "registro": registro, "resultado": res, "nota_devolucao": nd,
                   "opcoes": {"contestacoes": CONTESTACOES, "estados": ESTADOS, "causas": CAUSAS, "culpas": CULPAS, "destinos": DESTINOS,
                                "lacres": LACRES, "embalagens": EMBALAGENS}})
 
@@ -1603,9 +1758,18 @@ async def api_chegada(req: Request):
     return await api_detalhe(req)
 
 
+async def travada(d: dict) -> str:
+    """Com nota criada ou estoque lançado, mudar a conferência deixa o app diferente do Olist: só o administrador muda."""
+    x = await sql("SELECT EXISTS (SELECT 1 FROM entradas WHERE devolucao_id=%s AND estado IN ('lancada', 'mao', 'incerta', 'andamento')) AS estoque, "
+                  "EXISTS (SELECT 1 FROM emissoes WHERE devolucao_id=%s AND (nota_id IS NOT NULL OR estado IN ('andamento', 'incerta'))) AS nota", (d["id"], d["id"]), um=True)
+    return "o estoque já foi lançado" if x["estoque"] else "a nota de devolução já foi criada" if x["nota"] else ""
+
+
 async def api_conferir(req: Request):
     u = await usuario(req)
     d, b = await achar(req), await corpo(req)
+    if not u["admin"] and await sql("SELECT 1 FROM conferencias WHERE devolucao_id=%s", (d["id"],), um=True) and (motivo := await travada(d)):
+        raise Recusa(f"Esta conferência está fechada: {motivo}. Peça a um administrador para mudar.", 403)
     estado, causa, destino = b.get("estado"), b.get("causa"), b.get("destino")
     if estado not in ESTADOS:
         raise Recusa("Marque o estado do produto.")
@@ -1761,6 +1925,8 @@ async def api_culpa(req: Request):
     if "causa" in b:
         if b["causa"] not in CAUSAS:
             raise Recusa("Marque de quem foi o erro.")
+        if not u["admin"] and b["causa"] != d["causa"] and (motivo := await travada(d)):
+            raise Recusa(f"Esta conferência está fechada: {motivo}. Peça a um administrador para mudar.", 403)
         await marcar_causa(d, b["causa"])
         await sql("UPDATE conferencias SET causa=%s, alterada_em=now() WHERE devolucao_id=%s", (b["causa"], d["id"]))
     perdidos, novos = dict(d["perdidos"] or {}), {}
@@ -2118,8 +2284,10 @@ async def entrar_no_estoque() -> None:
     fila = await sql(f"SELECT d.*, e.nota_id AS nota_dev {JUNCAO_TUDO} JOIN emissoes e ON e.devolucao_id=d.id WHERE {ESTOQUE_ABERTO} AND {SEM_IMPEDIMENTO} AND en.devolucao_id IS NULL AND e.nota_id IS NOT NULL ORDER BY c.recebida_em")
     for d in fila:
         # a primeira entrada é conferida por uma pessoa no Olist antes das outras
-        feitas = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE estado='incerta') AS incertas FROM entradas WHERE estado IN ('lancada', 'incerta')", um=True)
-        if feitas["incertas"] or feitas["n"] and not await lido_ate(PRIMEIRA_ENTRADA):
+        feitas = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE estado='incerta') AS incertas, count(*) FILTER (WHERE estado='incerta' AND em > now() - interval '1 hour') AS agora "
+                           "FROM entradas WHERE estado IN ('lancada', 'incerta')", um=True)
+        # uma entrada em dúvida espera sozinha; o app só para por uma hora depois dela, ou de vez quando já são três
+        if feitas["agora"] or feitas["incertas"] >= 3 or feitas["n"] and not await lido_ate(PRIMEIRA_ENTRADA):
             log(f"estoque: {len(fila)} esperando a conferência de uma entrada anterior")
             return
         nota_id = d.pop("nota_dev")
@@ -2159,8 +2327,6 @@ async def ciclo_preparo() -> None:
             await entrar_no_estoque()
             await preparar_notas()
             await emitir_lote()
-            if vez == 0:
-                await contar_consumidor()
             if vez % 12 == 0:
                 await relatar_fora()
         except Exception as e:  # noqa: BLE001
@@ -2350,11 +2516,23 @@ def tipo_real(inicio: bytes) -> str | None:
         return "image/png"
     if inicio[:4] == b"RIFF" and inicio[8:12] == b"WEBP":
         return "image/webp"
+    if inicio[4:8] == b"ftyp" and inicio[8:12] in (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"):
+        return "image/heic"
     if inicio[4:8] == b"ftyp":
         return "video/quicktime" if inicio[8:12] == b"qt  " else "video/mp4"
     if inicio.startswith(b"\x1aE\xdf\xa3"):
         return "video/webm"
     return None
+
+
+def heic_para_jpg(arquivo: Path) -> None:
+    import pillow_heif
+    from PIL import Image, ImageOps
+    pillow_heif.register_heif_opener()
+    with Image.open(arquivo) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((2400, 2400))
+        img.save(arquivo, "JPEG", quality=85)
 
 
 async def api_midia(req: Request):
@@ -2379,6 +2557,13 @@ async def api_midia(req: Request):
         mime = tipo_real(inicio)
         if not mime:
             raise Recusa("Envie foto (JPG, PNG) ou vídeo (MP4, MOV).")
+        if mime == "image/heic":  # foto do iPhone que o aparelho não converteu: vira JPG, que abre em qualquer tela
+            try:
+                await asyncio.to_thread(heic_para_jpg, parcial)
+            except Exception as e:  # noqa: BLE001
+                log("foto HEIC não convertida:", type(e).__name__)
+                raise Recusa("Não consegui ler esta foto do iPhone. Tire outra pelo botão de foto do app.") from None
+            mime, tamanho = "image/jpeg", parcial.stat().st_size
         nome = f"{ident}{TIPOS_MIDIA[mime]}"
         parcial.rename(pasta / nome)
     finally:
@@ -2795,7 +2980,7 @@ async def vida(app):
                asyncio.create_task(ciclo(canais.amazon, sincronizar_amazon, INTERVALO * 4)),
                asyncio.create_task(ciclo(canais.tiktok, sincronizar_tiktok)),
                asyncio.create_task(ciclo(canais.shein, sincronizar_shein)),
-               asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()), asyncio.create_task(ciclo_preparo()),
+               asyncio.create_task(auditar()), asyncio.create_task(ciclo_vendas()), asyncio.create_task(ciclo_preparo()), asyncio.create_task(ciclo_aviso()),
                asyncio.create_task(ciclo(canais.olist, sincronizar_olist))] if SINCRONIZAR else []
     try:
         yield
@@ -2812,7 +2997,7 @@ app = Starlette(lifespan=vida, exception_handlers={Recusa: recusa, Exception: fa
     Route("/", pagina), Route("/saude", saude),
     Route("/api/entrar", api_entrar, methods=["POST"]), Route("/api/primeiro", api_primeiro, methods=["POST"]),
     Route("/api/sair", api_sair, methods=["POST"]), Route("/api/equipe", api_equipe, methods=["GET", "POST"]),
-    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/amazon", api_amazon), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/estoque", api_estoque, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
+    Route("/api/painel", api_painel), Route("/api/alerta", api_alerta), Route("/api/aviso", api_aviso), Route("/api/responsaveis", api_responsaveis, methods=["POST"]), Route("/api/amazon", api_amazon), Route("/api/perdidas", api_perdidas, methods=["GET", "POST"]), Route("/api/taxa", api_taxa), Route("/api/devolucoes", api_lista), Route("/api/buscar", api_buscar, methods=["POST"]), Route("/api/estoque", api_estoque, methods=["POST"]), Route("/api/leituras", api_leituras, methods=["GET", "POST"]), Route("/api/nova", api_nova, methods=["POST"]),
     Route("/api/devolucoes/{id:int}", api_detalhe), Route("/api/devolucoes/{id:int}/conferir", api_conferir, methods=["POST"]),
     Route("/api/devolucoes/{id:int}/registrar", api_registrar, methods=["POST"]), Route("/api/devolucoes/{id:int}/chegada", api_chegada, methods=["POST"]), Route("/api/fotos", api_fotos),
     Route("/api/devolucoes/{id:int}/resultado", api_resultado, methods=["POST"]), Route("/api/devolucoes/{id:int}/nota", api_nota),
